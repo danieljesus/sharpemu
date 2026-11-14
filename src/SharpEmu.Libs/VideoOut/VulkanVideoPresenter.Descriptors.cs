@@ -1662,6 +1662,8 @@ internal static unsafe partial class VulkanVideoPresenter
             if (!_worker)
             {
                 _bufferCache.BeginUploadBatch();
+                // Page-table entries of guest mappings and imported pieces that changed since the last bind.
+                _bufferCache.RefreshFallbackEntries();
             }
 
             try
