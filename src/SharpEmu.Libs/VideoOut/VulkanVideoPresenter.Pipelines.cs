@@ -1302,6 +1302,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (!_asyncGraphicsPipelines ||
                 (description.Tessellation is null && description.StaticParameters.Topology == PrimitiveTopology.PatchList))
             {
+                using var stall = HostCompileStall.Shared.Begin();
                 handle = CreateGraphicsPipeline(description);
                 return true;
             }
