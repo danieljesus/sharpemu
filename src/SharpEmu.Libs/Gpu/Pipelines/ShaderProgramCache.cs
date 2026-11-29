@@ -2455,8 +2455,8 @@ internal sealed partial class ShaderProgramCache
                 normalizeImageDescriptor: frontend?.NormalizeImageDescriptor,
                 imageNormalizationVersion: frontend?.ImageNormalizationVersion,
                 preferHeapRecords: record.PreferHeapRecords);
-            // A record's storage image selects as the session keeps them (RuntimeImageSwizzle.Canonical).
-            var specialization = RuntimeImageSwizzle.Canonical(plan, record.Specialization);
+            // A record's storage image selects and run-time buffer formats as the session keeps them.
+            var specialization = ResourceMaterializer.CanonicalBufferFormats(plan, RuntimeImageSwizzle.Canonical(plan, record.Specialization));
             var resources = ResourceMaterializer.ApplyTo(plan, specialization);
             layout = AllocateLayout(program, plan, resources, record.UserDataBase, record.UserDataCount, record.PushDataCursor,
                 record.Info.DispatchThreadDimensions, usesBufferLengths: frontend?.RequiresExplicitBufferLengths ?? false,
@@ -2550,8 +2550,8 @@ internal sealed partial class ShaderProgramCache
                 normalizeImageDescriptor: frontend?.NormalizeImageDescriptor,
                 imageNormalizationVersion: frontend?.ImageNormalizationVersion,
                 preferHeapRecords: record.PreferHeapRecords);
-            // A record's storage image selects as the session keeps them (RuntimeImageSwizzle.Canonical).
-            var specialization = RuntimeImageSwizzle.Canonical(plan, record.Specialization);
+            // A record's storage image selects and run-time buffer formats as the session keeps them.
+            var specialization = ResourceMaterializer.CanonicalBufferFormats(plan, RuntimeImageSwizzle.Canonical(plan, record.Specialization));
             var resources = ResourceMaterializer.ApplyTo(plan, specialization);
             layout = AllocateLayout(program, plan, resources, record.UserDataBase, record.UserDataCount, record.PushDataCursor, false,
                 usesBufferLengths: frontend?.RequiresExplicitBufferLengths ?? false,
@@ -2629,8 +2629,8 @@ internal sealed partial class ShaderProgramCache
                 normalizeImageDescriptor: frontend?.NormalizeImageDescriptor,
                 imageNormalizationVersion: frontend?.ImageNormalizationVersion,
                 preferHeapRecords: record.PreferHeapRecords);
-            // A record's storage image selects as the session keeps them (RuntimeImageSwizzle.Canonical).
-            var specialization = RuntimeImageSwizzle.Canonical(plan, record.Specialization);
+            // A record's storage image selects and run-time buffer formats as the session keeps them.
+            var specialization = ResourceMaterializer.CanonicalBufferFormats(plan, RuntimeImageSwizzle.Canonical(plan, record.Specialization));
             var resources = ResourceMaterializer.ApplyTo(plan, specialization);
             layout = AllocateLayout(program, plan, resources, record.UserDataBase, record.UserDataCount, record.PushDataCursor, false,
                 usesMeshDrawParameters: record.Mesh, pushDataAtTop: PushDataAtTop(stage), tableBlocks: UsesTableBlocks(host, stage),
