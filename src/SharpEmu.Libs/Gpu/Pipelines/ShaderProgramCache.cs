@@ -1995,12 +1995,20 @@ internal sealed partial class ShaderProgramCache
             // A task-launched program's payload counts in the payload-and-output limit.
             var payloadBytes = mesh.TaskLaunched ? SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.PayloadWordCount * 4 : 0u;
             if (outputBytes > limits.MaxOutputMemoryBytes || outputBytes + payloadBytes > limits.MaxPayloadAndOutputMemoryBytes)
+            {
+                // What the size is made of: the parameter locations come from the pixel shader's inputs when its mask is
+                // known, else from the exports and the interpolant count; the written ones are the program's own exports.
+                var written = MeshShaderConfiguration.ParameterLocations(request.Program, 0);
                 throw new ShaderProgramRejectedException($"The mesh output exceeds device memory limits: bytes={outputBytes} payload={payloadBytes} " +
                     $"output_limit={limits.MaxOutputMemoryBytes} payload_output_limit={limits.MaxPayloadAndOutputMemoryBytes} " +
                     $"hash=0x{source.Hash:X16} vertices={mesh.OutputVertexCapacity} primitives={mesh.OutputPrimitiveCapacity} " +
                     $"input_primitives={mesh.InputPrimitiveCountPerWorkgroup} parameters={parameterCount} auxiliary={auxiliaryVertexLocations} " +
                     $"layer={writesLayer} granularity={limits.OutputPerVertexGranularity}/{limits.OutputPerPrimitiveGranularity} " +
-                    $"task={mesh.TaskLaunched} auxiliary_outputs={SharpEmu.ShaderCompiler.Vulkan.Gen5SpirvTranslator.DescribeMeshAuxiliaryOutputs(request)}.");
+                    $"task={mesh.TaskLaunched} auxiliary_outputs={SharpEmu.ShaderCompiler.Vulkan.Gen5SpirvTranslator.DescribeMeshAuxiliaryOutputs(request)} " +
+                    $"locations=[{string.Join(',', parameterLocations)}] written=[{string.Join(',', written)}] " +
+                    $"pixel_mask={(request.MeshOutputLocationMask is { } mask ? $"0x{mask:X8}" : "unknown")} " +
+                    $"interpolants={request.RequiredVertexOutputCount}.");
+            }
         }
         var permutationDump = ShaderPermutationDump.WriteInputs(
             source, key, sourceWasCached, _programs.Keys, entry.Permutations,
