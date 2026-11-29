@@ -25,6 +25,8 @@ public sealed partial class DirectExecutionBackend
     private static long _monitorxInstructionsEmulated;
     private static int _clzeroSoftwareFallbackAnnounced;
     private static long _clzeroInstructionsEmulated;
+    private static int _cacheLineFlushSoftwareFallbackAnnounced;
+    private static long _cacheLineFlushesEmulated;
 
     private unsafe bool TryRecoverAmdCompatInstruction(void* contextRecord, ulong rip)
     {
@@ -89,11 +91,13 @@ public sealed partial class DirectExecutionBackend
         // CLZERO zeroes the 64-byte line containing rAX. Guests clear buffers with long runs of
         // it, either unrolled (CLZERO; LEA RAX,[base+n*64]; CLZERO; ...) or in a loop
         // (CLZERO; ADD RAX,64; CMP RAX,end; JB back), so one #UD per line would cost seconds per
-        // frame. After the faulting CLZERO, keep stepping the register-only instructions that
-        // feed it, zero each contiguous span with one write, and resume native code at the first
-        // instruction this does not model. Every stepped instruction touches only GPRs (and the
-        // fused CMP/Jcc writes the flags CMP would), so stopping anywhere is exact.
-        if (!TryDecodeClzeroRun(rip, out var instruction) || instruction.Mnemonic != Mnemonic.Clzero ||
+        // frame. CLWB and CLFLUSHOPT, missing on older Intel hosts, show up in the same kind of
+        // loops (CLWB [RDX]; ADD RDX,64; CMP RDX,RSI; JBE back). After the faulting instruction,
+        // keep stepping the register-only instructions that feed it, zero each contiguous CLZERO
+        // span with one write, and resume native code at the first instruction this does not
+        // model. Every stepped instruction touches only GPRs (and the fused CMP/Jcc writes the
+        // flags CMP would), so stopping anywhere is exact.
+        if (!TryDecodeClzeroRun(rip, out var instruction) || !IsCacheLineOp(in instruction) ||
             ActiveCpuContext is not { } context)
         {
             return false;
@@ -105,11 +109,14 @@ public sealed partial class DirectExecutionBackend
         var spanEnd = 0UL;
         var spanRip = rip;
         var current = rip;
-        var zeroed = 0UL;
+        var covered = 0UL;
         var lines = 0L;
-        var lastClzeroRip = 0UL;
+        var flushes = 0L;
+        var lastLineOpRip = 0UL;
+        var lastLineOpEnd = 0UL;
+        var lastLineOpZeroes = false;
 
-        for (var steps = 0; steps < ClzeroRunMaxInstructions && zeroed < ClzeroRunMaxBytes; steps++)
+        for (var steps = 0; steps < ClzeroRunMaxInstructions && covered < ClzeroRunMaxBytes; steps++)
         {
             if (instruction.Mnemonic == Mnemonic.Clzero)
             {
@@ -141,54 +148,86 @@ public sealed partial class DirectExecutionBackend
                 }
 
                 spanEnd += ClzeroLine;
-                zeroed += ClzeroLine;
+                covered += ClzeroLine;
                 lines++;
-                lastClzeroRip = instruction.Code == Code.Clzeroq ? current : 0;
+                lastLineOpRip = instruction.Code == Code.Clzeroq ? current : 0;
+                lastLineOpZeroes = true;
                 current += (ulong)instruction.Length;
+                lastLineOpEnd = current;
+            }
+            else if (IsCacheLineOp(in instruction))
+            {
+                // CLWB/CLFLUSHOPT only write a line back to (or evict it from) the cache
+                // hierarchy; host memory is coherent, so they have no data effect to model.
+                covered += ClzeroLine;
+                flushes++;
+                lastLineOpRip = current;
+                lastLineOpZeroes = false;
+                current += (ulong)instruction.Length;
+                lastLineOpEnd = current;
             }
             else if (TryStepClzeroFeeder(contextRecord, in instruction))
             {
                 current += (ulong)instruction.Length;
             }
-            else if (TryStepClzeroLoopBranch(contextRecord, in instruction, ref current, out var loop))
+            else
             {
-                // A loop that adds 64 to RAX and branches back to the CLZERO it just ran while
-                // RAX is below a limit zeroes [RAX, limit) line by line: do the remaining trips
-                // at once instead of decoding four instructions per line.
-                if (current == lastClzeroRip && loop.CounterOffset == CTX_RAX && loop.Step == ClzeroLine &&
-                    loop.Condition == ConditionCode.b)
+                var addRip = current;
+                if (!TryStepClzeroLoopBranch(contextRecord, in instruction, ref current, out var loop))
                 {
-                    var counter = ReadCtxU64(contextRecord, CTX_RAX);
-                    var trips = (loop.Limit - counter + ClzeroLine - 1) / ClzeroLine;
-                    var budget = (ClzeroRunMaxBytes - Math.Min(zeroed, ClzeroRunMaxBytes)) / ClzeroLine;
+                    break;
+                }
+
+                // A loop whose body is exactly <line op>; ADD counter,64; CMP counter,limit; Jcc
+                // back to that line op touches [counter, limit) line by line: do the remaining
+                // trips at once instead of decoding four instructions per line. A zeroing loop
+                // must also address its lines through the counter (RAX for CLZERO).
+                if (current == lastLineOpRip && addRip == lastLineOpEnd && loop.Step == ClzeroLine &&
+                    loop.Condition is ConditionCode.b or ConditionCode.be &&
+                    (!lastLineOpZeroes || loop.CounterOffset == CTX_RAX))
+                {
+                    var counter = ReadCtxU64(contextRecord, loop.CounterOffset);
+                    var remaining = loop.Limit - counter;
+                    var trips = loop.Condition == ConditionCode.b
+                        ? remaining / ClzeroLine + (remaining % ClzeroLine != 0 ? 1UL : 0UL)
+                        : remaining / ClzeroLine + 1;
+                    var budget = (ClzeroRunMaxBytes - Math.Min(covered, ClzeroRunMaxBytes)) / ClzeroLine;
                     var capped = trips > budget;
                     if (capped)
                     {
                         trips = budget;
                     }
 
-                    var line = counter & ~(ulong)(ClzeroLine - 1);
-                    if (trips > 0 && line != spanEnd)
+                    if (lastLineOpZeroes)
                     {
-                        if (!FlushClzeroSpan(memory, spanStart, spanEnd))
+                        var line = counter & ~(ulong)(ClzeroLine - 1);
+                        if (trips > 0 && line != spanEnd)
                         {
-                            RestoreGprs(contextRecord, snapshot);
-                            current = spanRip;
-                            lines = 0;
-                            break;
+                            if (!FlushClzeroSpan(memory, spanStart, spanEnd))
+                            {
+                                RestoreGprs(contextRecord, snapshot);
+                                current = spanRip;
+                                lines = 0;
+                                break;
+                            }
+
+                            SaveGprs(contextRecord, snapshot);
+                            spanRip = current;
+                            spanStart = line;
+                            spanEnd = line;
                         }
 
-                        SaveGprs(contextRecord, snapshot);
-                        spanRip = current;
-                        spanStart = line;
-                        spanEnd = line;
+                        spanEnd += trips * ClzeroLine;
+                        lines += (long)trips;
+                    }
+                    else
+                    {
+                        flushes += (long)trips;
                     }
 
-                    spanEnd += trips * ClzeroLine;
-                    zeroed += trips * ClzeroLine;
-                    lines += (long)trips;
+                    covered += trips * ClzeroLine;
                     counter += trips * ClzeroLine;
-                    WriteCtxU64(contextRecord, CTX_RAX, counter);
+                    WriteCtxU64(contextRecord, loop.CounterOffset, counter);
                     WriteCtxU32(contextRecord, CTX_EFLAGS,
                         (ReadCtxU32(contextRecord, CTX_EFLAGS) & ~ArithmeticFlagsMask) | CompareFlags(counter, loop.Limit));
                     if (capped)
@@ -198,10 +237,6 @@ public sealed partial class DirectExecutionBackend
 
                     current = loop.FallThrough;
                 }
-            }
-            else
-            {
-                break;
             }
 
             if (!TryDecodeClzeroRun(current, out instruction))
@@ -224,19 +259,31 @@ public sealed partial class DirectExecutionBackend
         WriteCtxU64(contextRecord, CTX_RIP, current);
 
         Interlocked.Add(ref _clzeroInstructionsEmulated, lines);
+        Interlocked.Add(ref _cacheLineFlushesEmulated, flushes);
         if (ClzeroStats)
         {
             RecordClzeroTrap(rip);
         }
 
-        if (Interlocked.Exchange(ref _clzeroSoftwareFallbackAnnounced, 1) == 0)
+        if (lines > 0 && Interlocked.Exchange(ref _clzeroSoftwareFallbackAnnounced, 1) == 0)
         {
             Console.Error.WriteLine(
                 "[LOADER][INFO] Host lacks AMD CLZERO used by the guest; emulating it in software.");
         }
 
+        if (flushes > 0 && Interlocked.Exchange(ref _cacheLineFlushSoftwareFallbackAnnounced, 1) == 0)
+        {
+            Console.Error.WriteLine(
+                "[LOADER][INFO] Host lacks CLWB/CLFLUSHOPT used by the guest; emulating them in software " +
+                "(host memory is coherent, so they have no data effect).");
+        }
+
         return true;
     }
+
+    private static bool IsCacheLineOp(in Instruction instruction) =>
+        instruction.Mnemonic == Mnemonic.Clzero ||
+        (instruction.Mnemonic is Mnemonic.Clwb or Mnemonic.Clflushopt && instruction.Op0Kind == OpKind.Memory);
 
     // Guest code is not rewritten at run time, so a decoded instruction stays valid for its RIP.
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, Instruction> ClzeroDecodeCache = new();
