@@ -23,10 +23,12 @@ public sealed partial class DirectExecutionBackend
     private static long _sse4aInstructionsEmulated;
     private static int _monitorxSoftwareFallbackAnnounced;
     private static long _monitorxInstructionsEmulated;
+    private static int _clzeroSoftwareFallbackAnnounced;
+    private static long _clzeroInstructionsEmulated;
 
     private unsafe bool TryRecoverAmdCompatInstruction(void* contextRecord, ulong rip)
     {
-        if (TryRecoverMonitorxMwaitx(contextRecord, rip))
+        if (TryRecoverMonitorxMwaitx(contextRecord, rip) || TryRecoverClzero(contextRecord, rip))
         {
             return true;
         }
@@ -68,6 +70,53 @@ public sealed partial class DirectExecutionBackend
             Console.Error.WriteLine(
                 "[LOADER][INFO] Host lacks AMD MONITORX/MWAITX used by the guest; " +
                 "emulating those instructions in software.");
+        }
+
+        return true;
+    }
+
+    private unsafe bool TryRecoverClzero(void* contextRecord, ulong rip)
+    {
+        // CLZERO is 0F 01 FC, optionally preceded by 67 to take its address from EAX
+        // instead of RAX. It zeroes the 64-byte cache line that contains that address.
+        var opcode = new byte[3];
+        if (!TryReadExecutableBytes(rip, opcode))
+        {
+            return false;
+        }
+
+        var addressSizeOverride = opcode[0] == 0x67;
+        if (addressSizeOverride && !TryReadExecutableBytes(rip, opcode = new byte[4]))
+        {
+            return false;
+        }
+
+        var start = addressSizeOverride ? 1 : 0;
+        if (opcode[start] != 0x0F || opcode[start + 1] != 0x01 || opcode[start + 2] != 0xFC)
+        {
+            return false;
+        }
+
+        var address = ReadCtxU64(contextRecord, CTX_RAX);
+        if (addressSizeOverride)
+        {
+            address &= 0xFFFF_FFFF;
+        }
+
+        address &= ~63UL;
+        if (ActiveCpuContext is not { } context ||
+            !context.Memory.TryWrite(address, stackalloc byte[64]))
+        {
+            return false;
+        }
+
+        WriteCtxU64(contextRecord, CTX_RIP, rip + (ulong)start + 3);
+
+        Interlocked.Increment(ref _clzeroInstructionsEmulated);
+        if (Interlocked.Exchange(ref _clzeroSoftwareFallbackAnnounced, 1) == 0)
+        {
+            Console.Error.WriteLine(
+                "[LOADER][INFO] Host lacks AMD CLZERO used by the guest; emulating it in software.");
         }
 
         return true;
