@@ -151,6 +151,13 @@ public sealed partial class DirectExecutionBackend
 			{
 				return -1;
 			}
+			// CLZERO runs fault once per run of cache lines; try it first so a hot clearing loop
+			// does not pay for the other decoders.
+			if (exceptionCode == StatusIllegalInstruction &&
+				TryRecoverClzero(contextRecord, rip))
+			{
+				return -1;
+			}
 			if (exceptionCode == StatusIllegalInstruction &&
 				TryRecoverIllegalInstruction(contextRecord, rip))
 			{

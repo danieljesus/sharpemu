@@ -28,7 +28,7 @@ public sealed partial class DirectExecutionBackend
 
     private unsafe bool TryRecoverAmdCompatInstruction(void* contextRecord, ulong rip)
     {
-        if (TryRecoverMonitorxMwaitx(contextRecord, rip) || TryRecoverClzero(contextRecord, rip))
+        if (TryRecoverMonitorxMwaitx(contextRecord, rip))
         {
             return true;
         }
@@ -75,50 +75,372 @@ public sealed partial class DirectExecutionBackend
         return true;
     }
 
+    // Upper bounds for one CLZERO recovery: instructions stepped and bytes zeroed before control
+    // returns to native code (the next CLZERO simply faults again and continues the run).
+    private const int ClzeroRunMaxInstructions = 1 << 16;
+    private const ulong ClzeroRunMaxBytes = 64UL << 20;
+    private const int ClzeroLine = 64;
+    private const uint ArithmeticFlagsMask = 0x8D5;
+
+    private static readonly byte[] ClzeroZeroes = new byte[256 * 1024];
+
     private unsafe bool TryRecoverClzero(void* contextRecord, ulong rip)
     {
-        // CLZERO is 0F 01 FC, optionally preceded by 67 to take its address from EAX
-        // instead of RAX. It zeroes the 64-byte cache line that contains that address.
-        var opcode = new byte[3];
-        if (!TryReadExecutableBytes(rip, opcode))
+        // CLZERO zeroes the 64-byte line containing rAX. Guests clear buffers with long runs of
+        // it, either unrolled (CLZERO; LEA RAX,[base+n*64]; CLZERO; ...) or in a loop
+        // (CLZERO; ADD RAX,64; CMP RAX,end; JB back), so one #UD per line would cost seconds per
+        // frame. After the faulting CLZERO, keep stepping the register-only instructions that
+        // feed it, zero each contiguous span with one write, and resume native code at the first
+        // instruction this does not model. Every stepped instruction touches only GPRs (and the
+        // fused CMP/Jcc writes the flags CMP would), so stopping anywhere is exact.
+        if (!TryDecodeClzeroRun(rip, out var instruction) || instruction.Mnemonic != Mnemonic.Clzero ||
+            ActiveCpuContext is not { } context)
         {
             return false;
         }
 
-        var addressSizeOverride = opcode[0] == 0x67;
-        if (addressSizeOverride && !TryReadExecutableBytes(rip, opcode = new byte[4]))
+        var memory = context.Memory;
+        Span<ulong> snapshot = stackalloc ulong[17];
+        var spanStart = 0UL;
+        var spanEnd = 0UL;
+        var spanRip = rip;
+        var current = rip;
+        var zeroed = 0UL;
+        var lines = 0L;
+        var lastClzeroRip = 0UL;
+
+        for (var steps = 0; steps < ClzeroRunMaxInstructions && zeroed < ClzeroRunMaxBytes; steps++)
+        {
+            if (instruction.Mnemonic == Mnemonic.Clzero)
+            {
+                var address = ReadCtxU64(contextRecord, CTX_RAX);
+                if (instruction.Code == Code.Clzerod)
+                {
+                    address &= 0xFFFF_FFFF;
+                }
+                else if (instruction.Code != Code.Clzeroq)
+                {
+                    break;
+                }
+
+                var line = address & ~(ulong)(ClzeroLine - 1);
+                if (spanEnd == spanStart || line != spanEnd)
+                {
+                    if (!FlushClzeroSpan(memory, spanStart, spanEnd))
+                    {
+                        RestoreGprs(contextRecord, snapshot);
+                        current = spanRip;
+                        lines = 0;
+                        break;
+                    }
+
+                    SaveGprs(contextRecord, snapshot);
+                    spanRip = current;
+                    spanStart = line;
+                    spanEnd = line;
+                }
+
+                spanEnd += ClzeroLine;
+                zeroed += ClzeroLine;
+                lines++;
+                lastClzeroRip = instruction.Code == Code.Clzeroq ? current : 0;
+                current += (ulong)instruction.Length;
+            }
+            else if (TryStepClzeroFeeder(contextRecord, in instruction))
+            {
+                current += (ulong)instruction.Length;
+            }
+            else if (TryStepClzeroLoopBranch(contextRecord, in instruction, ref current, out var loop))
+            {
+                // A loop that adds 64 to RAX and branches back to the CLZERO it just ran while
+                // RAX is below a limit zeroes [RAX, limit) line by line: do the remaining trips
+                // at once instead of decoding four instructions per line.
+                if (current == lastClzeroRip && loop.CounterOffset == CTX_RAX && loop.Step == ClzeroLine &&
+                    loop.Condition == ConditionCode.b)
+                {
+                    var counter = ReadCtxU64(contextRecord, CTX_RAX);
+                    var trips = (loop.Limit - counter + ClzeroLine - 1) / ClzeroLine;
+                    var budget = (ClzeroRunMaxBytes - Math.Min(zeroed, ClzeroRunMaxBytes)) / ClzeroLine;
+                    var capped = trips > budget;
+                    if (capped)
+                    {
+                        trips = budget;
+                    }
+
+                    var line = counter & ~(ulong)(ClzeroLine - 1);
+                    if (trips > 0 && line != spanEnd)
+                    {
+                        if (!FlushClzeroSpan(memory, spanStart, spanEnd))
+                        {
+                            RestoreGprs(contextRecord, snapshot);
+                            current = spanRip;
+                            lines = 0;
+                            break;
+                        }
+
+                        SaveGprs(contextRecord, snapshot);
+                        spanRip = current;
+                        spanStart = line;
+                        spanEnd = line;
+                    }
+
+                    spanEnd += trips * ClzeroLine;
+                    zeroed += trips * ClzeroLine;
+                    lines += (long)trips;
+                    counter += trips * ClzeroLine;
+                    WriteCtxU64(contextRecord, CTX_RAX, counter);
+                    WriteCtxU32(contextRecord, CTX_EFLAGS,
+                        (ReadCtxU32(contextRecord, CTX_EFLAGS) & ~ArithmeticFlagsMask) | CompareFlags(counter, loop.Limit));
+                    if (capped)
+                    {
+                        break;
+                    }
+
+                    current = loop.FallThrough;
+                }
+            }
+            else
+            {
+                break;
+            }
+
+            if (!TryDecodeClzeroRun(current, out instruction))
+            {
+                break;
+            }
+        }
+
+        if (spanEnd != spanStart && !FlushClzeroSpan(memory, spanStart, spanEnd))
+        {
+            RestoreGprs(contextRecord, snapshot);
+            current = spanRip;
+        }
+
+        if (current == rip)
         {
             return false;
         }
 
-        var start = addressSizeOverride ? 1 : 0;
-        if (opcode[start] != 0x0F || opcode[start + 1] != 0x01 || opcode[start + 2] != 0xFC)
+        WriteCtxU64(contextRecord, CTX_RIP, current);
+
+        Interlocked.Add(ref _clzeroInstructionsEmulated, lines);
+        if (ClzeroStats)
         {
-            return false;
+            RecordClzeroTrap(rip);
         }
 
-        var address = ReadCtxU64(contextRecord, CTX_RAX);
-        if (addressSizeOverride)
-        {
-            address &= 0xFFFF_FFFF;
-        }
-
-        address &= ~63UL;
-        if (ActiveCpuContext is not { } context ||
-            !context.Memory.TryWrite(address, stackalloc byte[64]))
-        {
-            return false;
-        }
-
-        WriteCtxU64(contextRecord, CTX_RIP, rip + (ulong)start + 3);
-
-        Interlocked.Increment(ref _clzeroInstructionsEmulated);
         if (Interlocked.Exchange(ref _clzeroSoftwareFallbackAnnounced, 1) == 0)
         {
             Console.Error.WriteLine(
                 "[LOADER][INFO] Host lacks AMD CLZERO used by the guest; emulating it in software.");
         }
 
+        return true;
+    }
+
+    // Guest code is not rewritten at run time, so a decoded instruction stays valid for its RIP.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, Instruction> ClzeroDecodeCache = new();
+    private static readonly bool ClzeroStats = Environment.GetEnvironmentVariable("SHARPEMU_CLZERO_STATS") == "1";
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, long> ClzeroTrapSites = new();
+    private static readonly System.Diagnostics.Stopwatch ClzeroStatsClock = System.Diagnostics.Stopwatch.StartNew();
+    private static long _clzeroTraps;
+    private static long _clzeroStatsLast;
+
+    private bool TryDecodeClzeroRun(ulong rip, out Instruction instruction)
+    {
+        if (ClzeroDecodeCache.TryGetValue(rip, out instruction))
+        {
+            return true;
+        }
+
+        if (!TryReadFaultingInstruction(rip, out instruction))
+        {
+            return false;
+        }
+
+        if (ClzeroDecodeCache.Count < 1 << 16)
+        {
+            ClzeroDecodeCache.TryAdd(rip, instruction);
+        }
+
+        return true;
+    }
+
+    private static void RecordClzeroTrap(ulong rip)
+    {
+        var traps = Interlocked.Increment(ref _clzeroTraps);
+        ClzeroTrapSites.AddOrUpdate(rip, 1, static (_, count) => count + 1);
+        var now = ClzeroStatsClock.ElapsedMilliseconds;
+        var last = Interlocked.Read(ref _clzeroStatsLast);
+        if (now - last < 2000 || Interlocked.CompareExchange(ref _clzeroStatsLast, now, last) != last)
+        {
+            return;
+        }
+
+        var top = ClzeroTrapSites.OrderByDescending(static pair => pair.Value).Take(6)
+            .Select(static pair => $"0x{pair.Key:X}:{pair.Value}");
+        Console.Error.WriteLine(
+            $"[LOADER][PERF] clzero traps={traps} lines={Interlocked.Read(ref _clzeroInstructionsEmulated)} sites={ClzeroTrapSites.Count} top={string.Join(' ', top)}");
+    }
+
+    private static bool FlushClzeroSpan(SharpEmu.HLE.ICpuMemory memory, ulong start, ulong end)
+    {
+        for (var address = start; address < end;)
+        {
+            var chunk = (int)Math.Min(end - address, (ulong)ClzeroZeroes.Length);
+            if (!memory.TryWrite(address, ClzeroZeroes.AsSpan(0, chunk)))
+            {
+                return false;
+            }
+
+            address += (ulong)chunk;
+        }
+
+        return true;
+    }
+
+    private static readonly int[] GprOffsets =
+    {
+        CTX_RAX, CTX_RCX, CTX_RDX, CTX_RBX, CTX_RSP, CTX_RBP, CTX_RSI, CTX_RDI,
+        CTX_R8, CTX_R9, CTX_R10, CTX_R11, CTX_R12, CTX_R13, CTX_R14, CTX_R15,
+    };
+
+    private unsafe static void SaveGprs(void* contextRecord, Span<ulong> snapshot)
+    {
+        for (var i = 0; i < GprOffsets.Length; i++)
+        {
+            snapshot[i] = ReadCtxU64(contextRecord, GprOffsets[i]);
+        }
+
+        snapshot[GprOffsets.Length] = ReadCtxU32(contextRecord, CTX_EFLAGS);
+    }
+
+    private unsafe static void RestoreGprs(void* contextRecord, ReadOnlySpan<ulong> snapshot)
+    {
+        for (var i = 0; i < GprOffsets.Length; i++)
+        {
+            WriteCtxU64(contextRecord, GprOffsets[i], snapshot[i]);
+        }
+
+        WriteCtxU32(contextRecord, CTX_EFLAGS, (uint)snapshot[GprOffsets.Length]);
+    }
+
+    // MOV r32/r64 from a GPR or an immediate, and LEA r32/r64: they write one GPR and no flags.
+    private unsafe bool TryStepClzeroFeeder(void* contextRecord, in Instruction instruction)
+    {
+        if (instruction.Op0Kind != OpKind.Register ||
+            !TryGetGprSlot(instruction.Op0Register, out var destOffset, out var size))
+        {
+            return false;
+        }
+
+        ulong value;
+        switch (instruction.Mnemonic)
+        {
+            case Mnemonic.Lea:
+                if (instruction.Op1Kind != OpKind.Memory || !TryComputeMemoryAddress(contextRecord, in instruction, out value))
+                {
+                    return false;
+                }
+
+                break;
+
+            case Mnemonic.Mov when instruction.Op1Kind == OpKind.Register:
+                if (!TryGetGprSlot(instruction.Op1Register, out var sourceOffset, out var sourceSize) || sourceSize != size)
+                {
+                    return false;
+                }
+
+                value = ReadCtxU64(contextRecord, sourceOffset);
+                break;
+
+            case Mnemonic.Mov when instruction.Op1Kind is OpKind.Immediate32 or OpKind.Immediate64 or OpKind.Immediate32to64:
+                value = instruction.GetImmediate(1);
+                break;
+
+            default:
+                return false;
+        }
+
+        WriteCtxU64(contextRecord, destOffset, size == GprOperandSize.Bits64 ? value : value & 0xFFFF_FFFF);
+        return true;
+    }
+
+    // ADD r64,imm; CMP r64,r64|imm; Jcc rel taken as one unit, so the flags ADD leaves never
+    // escape: CMP overwrites them and the unit writes exactly what CMP would.
+    private readonly record struct ClzeroLoop(int CounterOffset, ulong Step, ulong Limit, ConditionCode Condition, ulong FallThrough);
+
+    // Flags of CMP a,b (64-bit): CF, PF, AF, ZF, SF and OF.
+    private static uint CompareFlags(ulong a, ulong b)
+    {
+        var result = a - b;
+        var flags = 0u;
+        if (a < b) flags |= 0x001;
+        if ((System.Numerics.BitOperations.PopCount((uint)(result & 0xFF)) & 1) == 0) flags |= 0x004;
+        if (((a ^ b ^ result) & 0x10) != 0) flags |= 0x010;
+        if (result == 0) flags |= 0x040;
+        if ((long)result < 0) flags |= 0x080;
+        if ((long)((a ^ b) & (a ^ result)) < 0) flags |= 0x800;
+        return flags;
+    }
+
+    private unsafe bool TryStepClzeroLoopBranch(void* contextRecord, in Instruction add, ref ulong current, out ClzeroLoop loop)
+    {
+        loop = default;
+        if (add.Mnemonic != Mnemonic.Add || add.Op0Kind != OpKind.Register ||
+            add.Op1Kind is not (OpKind.Immediate8to64 or OpKind.Immediate32to64) ||
+            !TryGetGpr64Offset(add.Op0Register, out var counterOffset))
+        {
+            return false;
+        }
+
+        var cmpRip = current + (ulong)add.Length;
+        if (!TryDecodeClzeroRun(cmpRip, out var cmp) || cmp.Mnemonic != Mnemonic.Cmp ||
+            cmp.Op0Kind != OpKind.Register || cmp.Op0Register != add.Op0Register)
+        {
+            return false;
+        }
+
+        ulong limit;
+        if (cmp.Op1Kind == OpKind.Register && TryGetGpr64Offset(cmp.Op1Register, out var limitOffset))
+        {
+            limit = ReadCtxU64(contextRecord, limitOffset);
+        }
+        else if (cmp.Op1Kind is OpKind.Immediate8to64 or OpKind.Immediate32to64)
+        {
+            limit = cmp.GetImmediate(1);
+        }
+        else
+        {
+            return false;
+        }
+
+        var jccRip = cmpRip + (ulong)cmp.Length;
+        if (!TryDecodeClzeroRun(jccRip, out var jcc) || !jcc.IsJccShortOrNear)
+        {
+            return false;
+        }
+
+        var counter = ReadCtxU64(contextRecord, counterOffset) + add.GetImmediate(1);
+        var flags = CompareFlags(counter, limit);
+
+        bool taken;
+        switch (jcc.ConditionCode)
+        {
+            case ConditionCode.b: taken = (flags & 0x001) != 0; break;
+            case ConditionCode.ae: taken = (flags & 0x001) == 0; break;
+            case ConditionCode.e: taken = (flags & 0x040) != 0; break;
+            case ConditionCode.ne: taken = (flags & 0x040) == 0; break;
+            case ConditionCode.be: taken = (flags & 0x041) != 0; break;
+            case ConditionCode.a: taken = (flags & 0x041) == 0; break;
+            default: return false;
+        }
+
+        WriteCtxU64(contextRecord, counterOffset, counter);
+        WriteCtxU32(contextRecord, CTX_EFLAGS, (ReadCtxU32(contextRecord, CTX_EFLAGS) & ~ArithmeticFlagsMask) | flags);
+        var fallThrough = jccRip + (ulong)jcc.Length;
+        loop = new ClzeroLoop(counterOffset, add.GetImmediate(1), limit, jcc.ConditionCode, fallThrough);
+        current = taken ? jcc.NearBranchTarget : fallThrough;
         return true;
     }
 
