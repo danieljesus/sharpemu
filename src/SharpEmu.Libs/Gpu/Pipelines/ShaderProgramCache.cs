@@ -1996,7 +1996,11 @@ internal sealed partial class ShaderProgramCache
             var payloadBytes = mesh.TaskLaunched ? SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.PayloadWordCount * 4 : 0u;
             if (outputBytes > limits.MaxOutputMemoryBytes || outputBytes + payloadBytes > limits.MaxPayloadAndOutputMemoryBytes)
                 throw new ShaderProgramRejectedException($"The mesh output exceeds device memory limits: bytes={outputBytes} payload={payloadBytes} " +
-                    $"output_limit={limits.MaxOutputMemoryBytes} payload_output_limit={limits.MaxPayloadAndOutputMemoryBytes}.");
+                    $"output_limit={limits.MaxOutputMemoryBytes} payload_output_limit={limits.MaxPayloadAndOutputMemoryBytes} " +
+                    $"hash=0x{source.Hash:X16} vertices={mesh.OutputVertexCapacity} primitives={mesh.OutputPrimitiveCapacity} " +
+                    $"input_primitives={mesh.InputPrimitiveCountPerWorkgroup} parameters={parameterCount} auxiliary={auxiliaryVertexLocations} " +
+                    $"layer={writesLayer} granularity={limits.OutputPerVertexGranularity}/{limits.OutputPerPrimitiveGranularity} " +
+                    $"task={mesh.TaskLaunched}.");
         }
         var permutationDump = ShaderPermutationDump.WriteInputs(
             source, key, sourceWasCached, _programs.Keys, entry.Permutations,

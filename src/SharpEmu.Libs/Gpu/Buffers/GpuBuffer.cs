@@ -237,7 +237,29 @@ public unsafe class GpuBuffer : IDisposable
 
     internal ResourceSlotIdentifier CacheIdentifier { get; set; }
 
-    public ulong DeviceAddress => _deviceAddress != 0 ? _deviceAddress : throw SubmissionScheduler.Fatal("The buffer has no device address.");
+    public ulong DeviceAddress
+    {
+        get
+        {
+            if (_deviceAddress == 0) throw SubmissionScheduler.Fatal("The buffer has no device address.");
+            if (_handle.Handle == 0) ReportReleasedDeviceAddress(_deviceAddress, Size);
+            return _deviceAddress;
+        }
+    }
+
+    // A released buffer keeps its device address, which a stale binding would hand to the GPU: the read then lands in
+    // freed or reused device memory and the device is lost minutes later. The first such uses are reported with their stack.
+    private static int _releasedAddressReports;
+    private static long _releasedAddressUses;
+    public static long ReleasedAddressUses => Interlocked.Read(ref _releasedAddressUses);
+
+    private static void ReportReleasedDeviceAddress(ulong address, ulong size)
+    {
+        Interlocked.Increment(ref _releasedAddressUses);
+        if (Interlocked.Increment(ref _releasedAddressReports) > 8) return;
+        Console.Error.WriteLine(
+            $"[GPU][WARN][RELEASED_ADDRESS] device address 0x{address:X} size=0x{size:X} of a released buffer was read:{Environment.NewLine}{Environment.StackTrace}");
+    }
 
     // Created with ShaderDeviceAddressBit (rings are not).
     public bool HasDeviceAddress => _deviceAddress != 0;
