@@ -118,6 +118,7 @@ internal sealed partial class RenderRecorder
                 _keptComputePipeline = pipeline;
             }
 
+            Vulkan.DeviceFaultReport.NoteWork('c', program.Hash, 0);
             if (!TryReplayDispatch(record, computeProgram, input, in pipeline))
             {
                 RecordPreparedDispatch(record, computeProgram, input, program, in pipeline);

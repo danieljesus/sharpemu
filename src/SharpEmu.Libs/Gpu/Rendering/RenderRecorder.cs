@@ -558,6 +558,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             throw _host.Fatal("A task-launched mesh program reached a draw that is not automatic and indirect.");
         }
 
+        Vulkan.DeviceFaultReport.NoteWork('g', vertexInput.Stage.Program?.Hash ?? 0, pixelInput.Stage.Program?.Hash ?? 0);
         if (meshInput is null && indirectMesh is null && TryReplayDraw(record, ref state, inPlace, vertexInput, pixelInput, in indexSource, in emission, in draw))
         {
             return;

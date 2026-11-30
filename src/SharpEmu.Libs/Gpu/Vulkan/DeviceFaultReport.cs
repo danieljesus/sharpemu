@@ -47,9 +47,45 @@ internal static unsafe class DeviceFaultReport
     {
         if (!Requested || deviceAddress == 0 || !Buffers.TryRemove(deviceAddress, out var buffer)) return;
         Released.Enqueue((deviceAddress, buffer.Size, buffer.Usage, buffer.CpuAddress, buffer.Created, Interlocked.Increment(ref _sequence)));
-        while (Released.Count > 4096 && Released.TryDequeue(out _))
+        while (Released.Count > MaxReleased && Released.TryDequeue(out _))
         {
         }
+    }
+
+    // A lost device can read a buffer released long before, so the report keeps a session's worth of releases.
+    private const int MaxReleased = 1 << 17;
+
+    // The programs recorded last, newest at the cursor: the work in flight when the device is lost is among them.
+    private const int WorkRingSize = 1 << 13;
+    private static readonly (long Time, char Kind, ulong First, ulong Second)[] Work = new (long, char, ulong, ulong)[WorkRingSize];
+    private static long _workCursor;
+
+    internal static void NoteWork(char kind, ulong first, ulong second)
+    {
+        if (!Requested) return;
+        var slot = (int)((Interlocked.Increment(ref _workCursor) - 1) & (WorkRingSize - 1));
+        Work[slot] = (Environment.TickCount64, kind, first, second);
+    }
+
+    // The distinct programs of the last recordings, newest first, with how long before the report each was last recorded.
+    private static void DescribeWork(System.Text.StringBuilder report)
+    {
+        var cursor = Interlocked.Read(ref _workCursor);
+        var now = Environment.TickCount64;
+        var seen = new HashSet<(char, ulong, ulong)>();
+        var count = (int)Math.Min(cursor, WorkRingSize);
+        var listed = 0;
+        for (var back = 1; back <= count && listed < 96; back++)
+        {
+            var entry = Work[(int)((cursor - back) & (WorkRingSize - 1))];
+            if (!seen.Add((entry.Kind, entry.First, entry.Second))) continue;
+            listed++;
+            report.AppendLine(entry.Kind == 'c'
+                ? $"[GPU][FAULT] recent[{back}] cs=0x{entry.First:X16} age_ms={now - entry.Time}"
+                : $"[GPU][FAULT] recent[{back}] vs=0x{entry.First:X16} ps=0x{entry.Second:X16} age_ms={now - entry.Time}");
+        }
+
+        report.AppendLine($"[GPU][FAULT] recent recordings={cursor} distinct_listed={listed}");
     }
 
     private static readonly ManualResetEventSlim Done = new(false);
@@ -117,6 +153,7 @@ internal static unsafe class DeviceFaultReport
                         $"[GPU][FAULT] vendor code=0x{vendor.VendorFaultCode:X} data=0x{vendor.VendorFaultData:X} description=\"{Text(vendor.Description)}\"");
                 }
 
+                DescribeWork(report);
                 if (counts.VendorBinarySize != 0)
                 {
                     var path = Path.Combine(Path.GetTempPath(), $"sharpemu-device-fault-{Environment.ProcessId}.bin");
