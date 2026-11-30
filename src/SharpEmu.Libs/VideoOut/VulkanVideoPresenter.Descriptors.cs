@@ -467,6 +467,9 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         private const ulong ProvenMemoTicks = 8;
+
+        // SHARPEMU_STAGE_MEMO=0 prepares every stage from scratch instead of reusing a remembered preparation.
+        private static readonly bool StagePreparationMemos = Environment.GetEnvironmentVariable("SHARPEMU_STAGE_MEMO") != "0";
         internal static long _stageMemoProven;
 
         private bool IsFreshStagePreparation(StagePreparationMemo memo)
@@ -1096,7 +1099,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw Serial("host movie");
             }
 
-            if (frontendReady && !movieActive && !Gpu.Images.ImageClearTrace.Enabled && !MeshDrawTrace.Active &&
+            if (StagePreparationMemos && frontendReady && !movieActive && !Gpu.Images.ImageClearTrace.Enabled && !MeshDrawTrace.Active &&
                 TryFindStagePreparation(preparations, snapshot, stage.ShaderBase, out var memo))
             {
                 return ReuseStagePreparation(preparation, stage, program, memo, heapViews);

@@ -242,6 +242,7 @@ internal static unsafe partial class VulkanVideoPresenter
             foreach (var (buffer, memory) in submission.RetireBuffers)
             {
                 _deviceInfo.InvalidateDescriptorResources();
+                Gpu.Vulkan.DeviceFaultReport.UntrackHost(buffer.Handle);
                 _vk.DestroyBuffer(_device, buffer, null);
                 _deviceInfo.FreeMemory(memory);
             }

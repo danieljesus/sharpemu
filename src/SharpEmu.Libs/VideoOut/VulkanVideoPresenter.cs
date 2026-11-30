@@ -430,6 +430,12 @@ internal static unsafe partial class VulkanVideoPresenter
             };
             Check(_deviceInfo.AllocateMemory(memoryInfo, out memory, Gpu.Buffers.GpuResidency.PresenterBufferRole(usage)), "vkAllocateMemory");
             Check(_vk.BindBufferMemory(_device, buffer, memory, 0), "vkBindBufferMemory");
+            if (Gpu.Vulkan.DeviceFaultReport.Requested && (usage & BufferUsageFlags.ShaderDeviceAddressBit) != 0)
+            {
+                var addressInfo = new BufferDeviceAddressInfo { SType = StructureType.BufferDeviceAddressInfo, Buffer = buffer };
+                Gpu.Vulkan.DeviceFaultReport.TrackHost(buffer.Handle, _vk.GetBufferDeviceAddress(_device, &addressInfo), size, "Host");
+            }
+
             return buffer;
         }
 

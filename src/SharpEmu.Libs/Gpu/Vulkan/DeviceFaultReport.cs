@@ -14,7 +14,9 @@ internal static unsafe class DeviceFaultReport
     internal static readonly bool Requested = Environment.GetEnvironmentVariable("SHARPEMU_DEVICE_FAULT_REPORT") == "1";
 
     private static readonly ConcurrentDictionary<ulong, (ulong Size, string Usage, ulong CpuAddress, long Created)> Buffers = new();
-    private static readonly ConcurrentQueue<(ulong Address, ulong Size, string Usage, ulong CpuAddress, long Created, long Released)> Released = new();
+    private static readonly ConcurrentQueue<(ulong Address, ulong Size, string Usage, ulong CpuAddress, long Created, long Released, long ReleasedAt)> Released = new();
+    // Raw Vulkan buffers of the presenter (host buffers and the like) by handle, so their release is recorded too.
+    private static readonly ConcurrentDictionary<ulong, ulong> HostHandles = new();
     private static Vk? _vk;
     private static Device _device;
     private static int _written;
@@ -46,10 +48,24 @@ internal static unsafe class DeviceFaultReport
     internal static void Untrack(ulong deviceAddress)
     {
         if (!Requested || deviceAddress == 0 || !Buffers.TryRemove(deviceAddress, out var buffer)) return;
-        Released.Enqueue((deviceAddress, buffer.Size, buffer.Usage, buffer.CpuAddress, buffer.Created, Interlocked.Increment(ref _sequence)));
+        Released.Enqueue((deviceAddress, buffer.Size, buffer.Usage, buffer.CpuAddress, buffer.Created, Interlocked.Increment(ref _sequence),
+            Environment.TickCount64));
         while (Released.Count > MaxReleased && Released.TryDequeue(out _))
         {
         }
+    }
+
+    internal static void TrackHost(ulong handle, ulong deviceAddress, ulong size, string usage)
+    {
+        if (!Requested || deviceAddress == 0) return;
+        HostHandles[handle] = deviceAddress;
+        Track(deviceAddress, size, usage, 0);
+    }
+
+    internal static void UntrackHost(ulong handle)
+    {
+        if (!Requested || !HostHandles.TryRemove(handle, out var deviceAddress)) return;
+        Untrack(deviceAddress);
     }
 
     // A lost device can read a buffer released long before, so the report keeps a session's worth of releases.
@@ -182,7 +198,7 @@ internal static unsafe class DeviceFaultReport
 
     private static void DescribeBuffers(System.Text.StringBuilder report,
         KeyValuePair<ulong, (ulong Size, string Usage, ulong CpuAddress, long Created)>[] live,
-        (ulong Address, ulong Size, string Usage, ulong CpuAddress, long Created, long Released)[] released, ulong address)
+        (ulong Address, ulong Size, string Usage, ulong CpuAddress, long Created, long Released, long ReleasedAt)[] released, ulong address)
     {
         var low = 0;
         var high = live.Length;
@@ -214,7 +230,7 @@ internal static unsafe class DeviceFaultReport
             if (address >= entry.Address && address - entry.Address < entry.Size)
             {
                 report.AppendLine(
-                    $"[GPU][FAULT]   released buffer 0x{entry.Address:X16} size=0x{entry.Size:X} usage={entry.Usage} cpu=0x{entry.CpuAddress:X16} seq={entry.Created}..{entry.Released}");
+                    $"[GPU][FAULT]   released buffer 0x{entry.Address:X16} size=0x{entry.Size:X} usage={entry.Usage} cpu=0x{entry.CpuAddress:X16} seq={entry.Created}..{entry.Released} released_age_ms={Environment.TickCount64 - entry.ReleasedAt}");
             }
         }
     }

@@ -79,6 +79,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _deviceInfo.InvalidateDescriptorResources();
+            Gpu.Vulkan.DeviceFaultReport.UntrackHost(buffer.Handle);
             _vk.DestroyBuffer(_device, buffer, null);
             if (memory.Handle != 0)
             {
@@ -90,6 +91,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             _vk.UnmapMemory(_device, allocation.Memory);
             _deviceInfo.InvalidateDescriptorResources();
+            Gpu.Vulkan.DeviceFaultReport.UntrackHost(allocation.Buffer.Handle);
             _vk.DestroyBuffer(_device, allocation.Buffer, null);
             _deviceInfo.FreeMemory(allocation.Memory);
         }
