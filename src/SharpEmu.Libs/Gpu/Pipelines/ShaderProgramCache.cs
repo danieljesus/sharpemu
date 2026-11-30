@@ -2000,7 +2000,7 @@ internal sealed partial class ShaderProgramCache
                     $"hash=0x{source.Hash:X16} vertices={mesh.OutputVertexCapacity} primitives={mesh.OutputPrimitiveCapacity} " +
                     $"input_primitives={mesh.InputPrimitiveCountPerWorkgroup} parameters={parameterCount} auxiliary={auxiliaryVertexLocations} " +
                     $"layer={writesLayer} granularity={limits.OutputPerVertexGranularity}/{limits.OutputPerPrimitiveGranularity} " +
-                    $"task={mesh.TaskLaunched}.");
+                    $"task={mesh.TaskLaunched} auxiliary_outputs={SharpEmu.ShaderCompiler.Vulkan.Gen5SpirvTranslator.DescribeMeshAuxiliaryOutputs(request)}.");
         }
         var permutationDump = ShaderPermutationDump.WriteInputs(
             source, key, sourceWasCached, _programs.Keys, entry.Permutations,

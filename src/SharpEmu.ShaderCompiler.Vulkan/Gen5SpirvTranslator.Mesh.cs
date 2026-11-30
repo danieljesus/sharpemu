@@ -14,6 +14,13 @@ public static partial class Gen5SpirvTranslator
             outputs.Layer);
     }
 
+    // The auxiliary outputs a mesh program writes, for diagnostics: which built-ins the output memory counts.
+    public static string DescribeMeshAuxiliaryOutputs(ShaderCompileRequest request)
+    {
+        var outputs = CompilationContext.DescribeMeshAuxiliaryOutputs(request);
+        return $"point_size:{outputs.PointSize},clip:{outputs.Clip},cull:{outputs.Cull},layer:{outputs.Layer}";
+    }
+
     private sealed partial class CompilationContext
     {
         private Dictionary<uint, (uint Output, uint Value)> _meshParameters = [];
