@@ -2408,6 +2408,22 @@ public static partial class Gen5SpirvTranslator
         // An indirect access whose candidates all share one sampled class and the same conversion reads one
         // element picked at run time (a constant table maps the selector to the class element), instead of
         // repeating the operation once per candidate. handled is true when it tried and failed.
+        private static readonly bool LogRuntimeElementRejects = string.Equals(
+            Environment.GetEnvironmentVariable("SHARPEMU_LOG_RUNTIME_IMAGE_PICK"), "1", StringComparison.Ordinal);
+
+        // SHARPEMU_LOG_RUNTIME_IMAGE_PICK=1 names why an indirect access falls back to one case per candidate.
+        private bool RejectRuntimeElement(Gen5ShaderInstruction instruction, int candidates, string reason)
+        {
+            if (LogRuntimeElementRejects)
+            {
+                Console.Error.WriteLine(
+                    $"[GPU][INFO][RUNTIME_IMAGE_PICK] cs=0x{_request.Hash:X16} pc=0x{instruction.Pc:X} " +
+                    $"op={instruction.Opcode} candidates={candidates} reject: {reason}");
+            }
+
+            return false;
+        }
+
         private bool TryEmitImageOverRuntimeElement(
             Gen5ShaderInstruction instruction,
             Gen5ImageControl image,
@@ -2422,14 +2438,15 @@ public static partial class Gen5SpirvTranslator
             if (!info.NonUniformImageIndexing || elements.Count < 2 || instruction.Opcode is "ImageLoadMip" or "ImageStoreMip" ||
                 (_mipStatistics != 0 && _stage == Gen5SpirvStage.Pixel))
             {
-                return false;
+                return RejectRuntimeElement(instruction, elements.Count,
+                    $"indexing={info.NonUniformImageIndexing} opcode={instruction.Opcode} mipStatistics={_mipStatistics != 0}");
             }
 
             var first = info.Images[(int)elements[0].Resource];
             var firstKind = ImageDescriptorBinding.ForImage(first);
             if (firstKind is null || !_imageClasses.TryGetValue(firstKind.Value, out var firstClass) || firstClass.IsStorage)
             {
-                return false;
+                return RejectRuntimeElement(instruction, elements.Count, $"first kind={firstKind?.ToString() ?? "none"} class/storage");
             }
 
             foreach (var (candidateResource, _) in elements)
@@ -2441,7 +2458,11 @@ public static partial class Gen5SpirvTranslator
                     candidate.EmulatedCompareFunction != first.EmulatedCompareFunction ||
                     candidate.DepthCompare != first.DepthCompare)
                 {
-                    return false;
+                    return RejectRuntimeElement(instruction, elements.Count,
+                        $"candidate {candidateResource}: kind {ImageDescriptorBinding.ForImage(candidate)}/{firstKind} " +
+                        $"conversion {candidate.ConversionFormat}/{first.ConversionFormat} swizzle 0x{candidate.ShaderSwizzle:X}/0x{first.ShaderSwizzle:X} " +
+                        $"emulatedCompare {candidate.EmulatedCompareFunction}/{first.EmulatedCompareFunction} " +
+                        $"depthCompare {candidate.DepthCompare}/{first.DepthCompare}");
                 }
             }
 
