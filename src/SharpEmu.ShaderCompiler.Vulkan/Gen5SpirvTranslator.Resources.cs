@@ -2405,9 +2405,9 @@ public static partial class Gen5SpirvTranslator
             return false;
         }
 
-        // An indirect access whose candidates all share one sampled class and the same conversion reads one
-        // element picked at run time (a constant table maps the selector to the class element), instead of
-        // repeating the operation once per candidate. handled is true when it tried and failed.
+        // An indirect access whose candidates are a few runs, each of one sampled class and conversion, reads one
+        // element of each run picked at run time (a constant table maps the selector to the class element), instead
+        // of repeating the operation once per candidate. handled is true when it tried and failed.
         private static readonly bool LogRuntimeElementRejects = string.Equals(
             Environment.GetEnvironmentVariable("SHARPEMU_LOG_RUNTIME_IMAGE_PICK"), "1", StringComparison.Ordinal);
 
@@ -2449,52 +2449,123 @@ public static partial class Gen5SpirvTranslator
                 return RejectRuntimeElement(instruction, elements.Count, $"first kind={firstKind?.ToString() ?? "none"} class/storage");
             }
 
-            foreach (var (candidateResource, _) in elements)
+            // A depth-compare table mixes candidates the hardware compares with ones the shader compares (a format with
+            // no depth equivalent): two classes. BuildSpecialization puts the shader-compared ones last, so the table is
+            // a few runs of one class each, and each run reads one element picked at run time. Their bounds follow the
+            // padded layout (FitVariableImageTables), not the candidate count, so a table that grows keeps its module.
+            var runs = new List<(int Start, int End)>();
+            var runStart = 0;
+            for (var index = 1; index <= elements.Count; index++)
             {
-                var candidate = info.Images[(int)candidateResource];
-                if (ImageDescriptorBinding.ForImage(candidate) != firstKind ||
-                    candidate.ConversionFormat != first.ConversionFormat ||
-                    candidate.ShaderSwizzle != first.ShaderSwizzle ||
-                    candidate.EmulatedCompareFunction != first.EmulatedCompareFunction ||
-                    candidate.DepthCompare != first.DepthCompare)
+                if (index < elements.Count && SameRuntimeClass(info.Images[(int)elements[index].Resource], info.Images[(int)elements[runStart].Resource]))
                 {
-                    return RejectRuntimeElement(instruction, elements.Count,
-                        $"candidate {candidateResource}: kind {ImageDescriptorBinding.ForImage(candidate)}/{firstKind} " +
-                        $"conversion {candidate.ConversionFormat}/{first.ConversionFormat} swizzle 0x{candidate.ShaderSwizzle:X}/0x{first.ShaderSwizzle:X} " +
-                        $"emulatedCompare {candidate.EmulatedCompareFunction}/{first.EmulatedCompareFunction} " +
-                        $"depthCompare {candidate.DepthCompare}/{first.DepthCompare}");
+                    continue;
+                }
+
+                runs.Add((runStart, index));
+                runStart = index;
+            }
+
+            if (runs.Count > MaxRuntimeElementRuns)
+            {
+                var (start, end) = runs[1];
+                var candidate = info.Images[(int)elements[start].Resource];
+                return RejectRuntimeElement(instruction, elements.Count,
+                    $"{runs.Count} runs; candidate {elements[start].Resource}: kind {ImageDescriptorBinding.ForImage(candidate)}/{firstKind} " +
+                    $"conversion {candidate.ConversionFormat}/{first.ConversionFormat} swizzle 0x{candidate.ShaderSwizzle:X}/0x{first.ShaderSwizzle:X} " +
+                    $"emulatedCompare {candidate.EmulatedCompareFunction}/{first.EmulatedCompareFunction} " +
+                    $"depthCompare {candidate.DepthCompare}/{first.DepthCompare}");
+            }
+
+            foreach (var (start, _) in runs)
+            {
+                var runKind = ImageDescriptorBinding.ForImage(info.Images[(int)elements[start].Resource]);
+                if (runKind is null || !_imageClasses.TryGetValue(runKind.Value, out var runClass) || runClass.IsStorage)
+                {
+                    return RejectRuntimeElement(instruction, elements.Count, $"run kind={runKind?.ToString() ?? "none"} class/storage");
                 }
             }
 
             handled = true;
             _module.AddCapability(SpirvCapability.ShaderNonUniform);
             _module.AddCapability(SpirvCapability.SampledImageArrayNonUniformIndexing);
+            if (runs.Count == 1)
+            {
+                return EmitImageOverRuntimeRun(instruction, image, selector, elements, 0, elements.Count, out error);
+            }
+
+            var emitted = true;
+            var runError = string.Empty;
+            for (var run = 0; run < runs.Count && emitted; run++)
+            {
+                var (start, end) = runs[run];
+                var inRun = UCmp(SpirvOp.ULessThan, selector, UInt((uint)end));
+                if (start != 0)
+                {
+                    inRun = _module.AddInstruction(SpirvOp.LogicalAnd, _boolType,
+                        UCmp(SpirvOp.UGreaterThanEqual, selector, UInt((uint)start)), inRun);
+                }
+
+                EmitConditional(inRun, () =>
+                {
+                    if (!EmitImageOverRuntimeRun(instruction, image, selector, elements, start, end, out runError))
+                    {
+                        emitted = false;
+                    }
+                });
+            }
+
+            error = runError;
+            return emitted;
+        }
+
+        // At most this many runs of one class each are picked at run time; more fall back to one case per candidate.
+        private const int MaxRuntimeElementRuns = 4;
+
+        private static bool SameRuntimeClass(ImageResource candidate, ImageResource first) =>
+            ImageDescriptorBinding.ForImage(candidate) == ImageDescriptorBinding.ForImage(first) &&
+            candidate.ConversionFormat == first.ConversionFormat &&
+            candidate.ShaderSwizzle == first.ShaderSwizzle &&
+            candidate.EmulatedCompareFunction == first.EmulatedCompareFunction &&
+            candidate.DepthCompare == first.DepthCompare;
+
+        // Reads the element of candidates [start, end), all of one class, that the selector picks.
+        private bool EmitImageOverRuntimeRun(
+            Gen5ShaderInstruction instruction,
+            Gen5ImageControl image,
+            uint selector,
+            IReadOnlyList<(uint Resource, uint Element)> elements,
+            int start,
+            int end,
+            out string error)
+        {
+            var offset = start == 0 ? selector : _module.AddInstruction(SpirvOp.ISub, _uintType, selector, UInt((uint)start));
             uint runtimeElement;
             var consecutive = true;
-            for (var index = 1; index < elements.Count && consecutive; index++)
+            for (var index = start + 1; index < end && consecutive; index++)
             {
-                consecutive = elements[index].Element == elements[0].Element + (uint)index;
+                consecutive = elements[index].Element == elements[start].Element + (uint)(index - start);
             }
 
             if (consecutive)
             {
-                runtimeElement = IAdd(selector, UInt(elements[0].Element));
+                runtimeElement = IAdd(offset, UInt(elements[start].Element));
             }
             else
             {
-                var tableType = _module.TypeArray(_uintType, (uint)elements.Count);
+                var tableType = _module.TypeArray(_uintType, (uint)(end - start));
                 var table = _module.AddGlobalVariable(
                     _module.TypePointer(SpirvStorageClass.Private, tableType),
                     SpirvStorageClass.Private,
-                    _module.ConstantComposite(tableType, elements.Select(element => UInt(element.Element)).ToArray()));
+                    _module.ConstantComposite(tableType, elements.Skip(start).Take(end - start).Select(element => UInt(element.Element)).ToArray()));
                 _interfaces.Add(table);
                 var slot = _module.AddInstruction(
-                    SpirvOp.AccessChain, _module.TypePointer(SpirvStorageClass.Private, _uintType), table, selector);
+                    SpirvOp.AccessChain, _module.TypePointer(SpirvStorageClass.Private, _uintType), table, offset);
                 runtimeElement = Load(_uintType, slot);
             }
 
             if (!TryResolveLayoutImage(instruction, image, out var resource, out var imageObject, out var dstSelect, out error,
-                    elements[0], runtimeElement: runtimeElement))
+                    elements[start], runtimeElement: runtimeElement))
             {
                 return false;
             }

@@ -647,6 +647,90 @@ public sealed class DirectImageTableTests
         }
     }
 
+    // A shadow table that binds more depth textures, or finds them in another order, keeps its module: the
+    // hardware-compared and shader-compared candidates are two runs picked at run time over a padded layout.
+    [Fact]
+    public void ComparedTableThatGrowsKeepsItsModule()
+    {
+        const uint TableStart = 0x1000 + 344;
+        const uint SamplerStart = 0x1000 + 600 + 32 * 32;
+        var source = CreateGuardedProgram();
+        source = source with
+        {
+            Instructions = source.Instructions.Where(instruction => instruction.Pc != 52).Select(instruction => instruction.Pc switch
+            {
+                48 => ScalarLoad(48, 0, 12, 4, immediateOffset: (int)(SamplerStart - 0x1000)),
+                60 => Image(60, "ImageSampleC", 4, samplerRegister: 12, dmask: 1, vectorAddress: 1),
+                _ => instruction,
+            }).ToArray(),
+        };
+
+        ShaderResourcePlan Plan() => ShaderResourcePlan.Extract(source, ShaderStage.Compute, Hash, 0, 2, bindlessHeap: true);
+
+        // distinct records hold their own depth texture; the rest repeat record 0. Record 1 is the color texture.
+        (ResourceSpecialization Specialization, byte[] Spirv) Compile(ShaderResourcePlan plan, int distinct, bool reversed)
+        {
+            bool Read(ulong address, out uint word)
+            {
+                word = 0;
+                if (address >= SamplerStart && address < SamplerStart + 16)
+                {
+                    word = address == SamplerStart ? 3u << 12 : 0u;
+                    return true;
+                }
+
+                if (address < TableStart || address >= TableStart + 32 * 32) return false;
+                var record = (uint)((address - TableStart) / 32);
+                if (record >= distinct) record = 0;
+                var texture = reversed && record > 1 ? (uint)distinct + 1 - record : record;
+                word = ((address - TableStart) % 32 / 4) switch
+                {
+                    0 => 0x1000u + texture,
+                    1 => (record == 1 ? 56u : GuestImageFormat.Format32Float) << 20,
+                    3 => 0xFACu | (9u << 28),
+                    _ => 0,
+                };
+                return true;
+            }
+
+            var snapshot = new ResourceSnapshot();
+            var specialization = new ResourceSpecialization();
+            Assert.True(ResourceMaterializer.Materialize(plan, Inputs([0x1000, 0], Read, Read), ref snapshot, ref specialization,
+                out var failure), $"materialize {failure}");
+            var resources = ResourceMaterializer.ApplyTo(plan, specialization);
+            var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(source, 0, 2),
+                false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), false);
+            var request = new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = 1, ThreadCountX = 1 };
+            Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+            return (specialization, shader.Spirv);
+        }
+
+        var plan = Plan();
+        Assert.True(plan.Info.Images[0].DepthCompare);
+        var small = Compile(plan, 20, false);
+        var grown = Compile(plan, 29, false);
+        var reordered = Compile(plan, 29, true);
+        var fresh = Compile(Plan(), 29, true);
+        Assert.Single(small.Specialization.Images, image => image.EmulatedCompareFunction == 3);
+        Assert.Equal(small.Specialization, grown.Specialization);
+        Assert.Equal(small.Specialization, reordered.Specialization);
+        Assert.Equal(small.Specialization, fresh.Specialization);
+        Assert.Equal(small.Spirv, grown.Spirv);
+        Assert.Equal(small.Spirv, reordered.Spirv);
+        Assert.Equal(small.Spirv, fresh.Spirv);
+
+        // One sample for each run, not one per candidate: candidate 0, the depth textures and the color one.
+        var samples = 0;
+        for (var word = 5; word < small.Spirv.Length / 4;)
+        {
+            var instruction = BitConverter.ToUInt32(small.Spirv, word * 4);
+            if ((instruction & 0xFFFF) is >= 87 and <= 90) samples++;
+            word += (int)Math.Max(1, instruction >> 16);
+        }
+
+        Assert.InRange(samples, 2, 4);
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]

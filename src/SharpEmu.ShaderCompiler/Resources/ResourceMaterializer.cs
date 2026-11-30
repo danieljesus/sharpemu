@@ -1858,9 +1858,11 @@ public static partial class ResourceMaterializer
     // conversion and swizzle), the candidate count does not shape the module, so such a table keeps a layout per
     // table, the most candidates and keys it has needed so far rounded up to powers of two and never shrinking, and
     // pads the candidate list with null images. A padded candidate is never mapped to by a key, so no access reads it;
-    // it takes the class of the typed candidates (BuildSpecialization), so it does not add a case or a class. No key
-    // and no candidate is dropped: a table that outgrows the largest layout, or whose candidates mix classes (those
-    // are compiled one case per candidate, where a padded candidate would only add a dead case), keeps its exact shape.
+    // it takes the class of the typed candidates (BuildSpecialization), so it does not add a case or a class. A
+    // depth-compare table also pads: its hardware-compared and shader-compared candidates are two runs the translator
+    // picks at run time, and the padding sits between them, so neither run moves when the table grows. No key and no
+    // candidate is dropped: a table that outgrows the largest layout, or whose candidates mix other classes (those are
+    // compiled one case per candidate, where a padded candidate would only add a dead case), keeps its exact shape.
     private static void FitVariableImageTables(ShaderResourcePlan plan, MaterializedSnapshot snapshot)
     {
         if (!plan.Info.NonUniformImageIndexing)
@@ -1907,17 +1909,21 @@ public static partial class ResourceMaterializer
 
     // Whether the translator can index the table's candidates at run time: a sampled color image whose usable
     // candidates agree on everything the module is built from (dimension, cube, numeric class and, when converted,
-    // the format and swizzle). Mirrors the specialization of BuildSpecialization and the check of
-    // Gen5SpirvTranslator.TryEmitImageOverRuntimeElement.
+    // the format and swizzle). A depth-compare table may hold two such classes, the candidates the hardware compares
+    // and those the shader compares (no depth equivalent), which BuildSpecialization puts last: the translator picks
+    // each run at run time, and a padded null candidate joins the hardware-compared run, so that run must be what a
+    // null candidate compiles to (a 2D or 2D-array read, not a cube). Mirrors the specialization of
+    // BuildSpecialization and the check of Gen5SpirvTranslator.TryEmitImageOverRuntimeElement.
     private static bool RunTimeIndexable(ShaderResourcePlan plan, ImageResource baseImage, IndirectImageTable table)
     {
-        if (baseImage.ResourceClass != ImageResourceClass.Sampled || baseImage.Atomic || baseImage.DepthCompare ||
+        if (baseImage.ResourceClass != ImageResourceClass.Sampled || baseImage.Atomic ||
             (RecordMipStatistics && plan.Stage == ShaderStage.Pixel))
         {
             return false;
         }
 
-        (ImageDimension Dimension, bool Cube, ImageNumericClass Class, uint Conversion, uint Swizzle)? first = null;
+        (ImageDimension Dimension, bool Cube, ImageNumericClass Class, uint Conversion, uint Swizzle)? hardware = null;
+        (ImageDimension Dimension, bool Cube, ImageNumericClass Class, uint Conversion, uint Swizzle)? inShader = null;
         foreach (var candidate in table.Descriptors)
         {
             var words = candidate.Dwords;
@@ -1937,15 +1943,23 @@ public static partial class ResourceMaterializer
             var conversion = ImageConversionFormat(format);
             var signature = (dimension, GuestImageFormat.ImageTypeOf(words) == GuestImageFormat.ImageTypeCube, numericClass,
                 conversion, conversion != GuestImageFormat.Invalid ? words[3] & 0xFFF : baseImage.ShaderSwizzle);
-            if (first is { } expected && expected != signature)
+            ref var expected = ref baseImage.DepthCompare && !GuestImageFormat.HasDepthEquivalent(format) ? ref inShader : ref hardware;
+            if (expected is { } seen && seen != signature)
             {
                 return false;
             }
 
-            first = signature;
+            expected = signature;
         }
 
-        return first is not null;
+        if (baseImage.DepthCompare && hardware is { } compared &&
+            (compared.Cube || compared.Class != ImageNumericClass.Float ||
+             compared.Dimension != (SampledArrayRead(baseImage) ? ImageDimension.Dim2DArray : ImageDimension.Dim2D)))
+        {
+            return false;
+        }
+
+        return hardware is not null || inShader is not null;
     }
 
     // The power of two that holds count, between minimum and maximum.
