@@ -144,6 +144,7 @@ internal static unsafe partial class VulkanVideoPresenter
         FormattableString.Invariant($"tail_producer=busy:{_tailByProducer[0].Take()},idle:{_tailByProducer[1].Take()},blocked:{_tailByProducer[2].Take()},space:{_tailByProducer[3].Take()},run:{_tailByProducer[4].Take()} ") +
         "round_trips=" + TakeRoundTrips() + " " + Presenter.TakeCommandReadReport() + " " + SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.TakeProgramReport() + " " +
         SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.TakeFastReport() + " " + SharpEmu.Libs.Gpu.Pipelines.ShaderPipelineCache.TakePairReport() + " " + SubmissionScheduler.TakeDeferredReport() + " " +
+        "worker_task_mesh=" + Interlocked.Exchange(ref RecordingHost.WorkerTaskMeshDraws, 0) + " " +
         "serial_reasons=" + TakeSerialReasons() + " " + GuestImageCache.TakeSliceLookupReport() + " " + TakeGcReport() + " " + Diagnostics.ItemCostTally.TakeReport() + " posts=" + TakePosts();
 
     private static double Ticks(ThreadCounter ticks) => ticks.Take() * 1000.0 / System.Diagnostics.Stopwatch.Frequency;

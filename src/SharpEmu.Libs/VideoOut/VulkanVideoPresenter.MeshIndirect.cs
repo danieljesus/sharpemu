@@ -22,11 +22,17 @@ internal static unsafe partial class VulkanVideoPresenter
         private static int _clampWarned;
         private static int _overLimitDraws;
 
+        // SHARPEMU_WORKER_TASK_MESH=1 records a task-launched automatic mesh draw on a render worker: its arguments are a
+        // slice use (ObtainBufferForSlice), validated at the join like a storage buffer, instead of a render-thread obtain.
+        // The conversion path still needs the render thread.
+        private static readonly bool WorkerTaskMesh = Environment.GetEnvironmentVariable("SHARPEMU_WORKER_TASK_MESH") == "1";
+        internal static long WorkerTaskMeshDraws;
+
         public bool SupportsIndirectMeshDraw => _presenter._supportsMeshShader && _presenter._cmdDrawMeshTasksIndirect is not null;
 
         public IIndirectMeshDraw PrepareIndirectMeshDraw(in IndirectMeshDrawRequest request)
         {
-            if (_worker)
+            if (_worker && !(WorkerTaskMesh && request.TaskLaunched && request.Automatic && _presenter._supportsTaskShader))
             {
                 throw Serial("indirect mesh draw", resumable: true);
             }
@@ -75,9 +81,10 @@ internal static unsafe partial class VulkanVideoPresenter
             // The task stage loads the arguments as dwords, as the command processor reads them.
             if ((request.ArgumentsAddress & 3) != 0)
                 throw SubmissionScheduler.Fatal($"A task-launched mesh draw's arguments are not dword aligned: 0x{request.ArgumentsAddress:X16}.");
-            var arguments = RetainMeshInput(request.ArgumentsAddress, 16);
+            var arguments = _worker ? RetainMeshInputForSlice(request.ArgumentsAddress, 16) : RetainMeshInput(request.ArgumentsAddress, 16);
             try
             {
+                if (_worker) Interlocked.Increment(ref WorkerTaskMeshDraws);
                 var draw = new TaskLaunchedMesh(this, arguments, request.ArgumentsAddress);
                 if (arguments.Buffer.HasDeviceAddress)
                 {
@@ -151,8 +158,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 owner._presenter._cmdDrawMeshTasks(command, 1, 1, 1);
                 _drawn = true;
-                // The arguments' buffer stays retained until the GPU has read them.
-                owner._scheduler.QueueCompletionAction(arguments.Dispose);
+                // The arguments' buffer stays retained until the GPU has read them; a slice use is held by its slice instead.
+                if (arguments.Retained) owner._scheduler.QueueCompletionAction(arguments.Dispose);
                 owner._presenter._occlusionQueries?.TraceDraw();
                 if (MeshDrawTrace.Active) MeshDrawTrace.RecordedCommand((ulong)command.Handle);
                 owner._gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.MeshDraw,
@@ -177,6 +184,13 @@ internal static unsafe partial class VulkanVideoPresenter
             return new RetainedMeshInput(buffer, offset);
         }
 
+        // A worker's read of mesh arguments: a slice use, which the slice keeps and the join validates.
+        private RetainedMeshInput RetainMeshInputForSlice(ulong address, ulong size)
+        {
+            var (buffer, offset) = ObtainBufferForSlice(address, size, isWritten: false, isTexelBuffer: false);
+            return new RetainedMeshInput(buffer, offset, retain: false);
+        }
+
         private sealed class RetainedMeshInput : IDisposable
         {
             private GpuBuffer? _buffer;
@@ -185,12 +199,16 @@ internal static unsafe partial class VulkanVideoPresenter
             public GpuBuffer Buffer { get; }
             public ulong Offset { get; }
 
-            public RetainedMeshInput(GpuBuffer buffer, ulong offset)
+            public bool Retained { get; }
+
+            public RetainedMeshInput(GpuBuffer buffer, ulong offset, bool retain = true)
             {
-                _buffer = buffer;
                 Buffer = buffer;
                 Offset = offset;
                 Binding = new BufferBinding(buffer.Handle.Handle, offset);
+                Retained = retain;
+                if (!retain) return;
+                _buffer = buffer;
                 _stream = (buffer as GpuRingBuffer)?.RetainContents();
                 buffer.RetainForeignRead();
             }
