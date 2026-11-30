@@ -449,6 +449,10 @@ public sealed partial class ResourceMaterializationCache
 
         public bool IsLearnable(int index) => IsUsed(_candidateMask, index) && !IsUsed(_rejected, index) && !IsUsed(Active, index);
 
+        // The candidate words still being learned, with the active ones: what a sighting leaves out of its key
+        // (SHARPEMU_REBASE_SIGHTING), so the same draw with moved per-draw pointers counts as seen before.
+        public ulong[] SightingMask => Or(Active, AndNot(_candidateMask, _rejected));
+
         private enum LearnOutcome { NoPrevious, Shape, NonCandidateWord, Identical, RejectedWord, Unpredicted, BasesDisagree, PredictionRejected, PredictionConfirmed, Rejected, Confirmed, Activated, Count }
 
         private static readonly ThreadCounter[] _learnOutcomes = Enumerable.Range(0, (int)LearnOutcome.Count).Select(_ => new ThreadCounter()).ToArray();
@@ -831,6 +835,7 @@ public sealed partial class ResourceMaterializationCache
     private const int MinVolatilePeriod = 32;
     private const int MaxVolatilePeriod = 1024;
     private const int SightingSlots = 1 << 15;
+    private static readonly bool RebaseSighting = Environment.GetEnvironmentVariable("SHARPEMU_REBASE_SIGHTING") == "1";
 
     private readonly ulong[]? _sightings;
 
@@ -896,21 +901,28 @@ public sealed partial class ResourceMaterializationCache
 
         var differing = 0;
         var changed = -1;
+        Span<(int Index, uint Old, uint New)> changes = stackalloc (int, uint, uint)[MultiChurnSampleWords];
+        var sampled = 0;
         for (var index = 0; index < previous.Length; index++)
         {
             if (previous[index] == userData[index])
                 continue;
+            var old = previous[index];
             previous[index] = userData[index];
             if (learned is not null && !IsUsed(learned, index))
                 continue;
             differing++;
             changed = index;
+            if (sampled < changes.Length) changes[sampled++] = (index, old, userData[index]);
         }
 
         if (differing != 1)
         {
             if (differing > 1)
+            {
                 _totalChurnMulti.Increment();
+                if (MissDiagnosticsEnabled) NoteMultiChurn(changes[..sampled], differing, rebase);
+            }
             return;
         }
 
@@ -922,7 +934,63 @@ public sealed partial class ResourceMaterializationCache
 
     private static string TakeChurnReport() =>
         FormattableString.Invariant($" churn_learnable={_totalChurnLearnable.Take()} churn_unlearnable={_totalChurnUnlearnable.Take()} churn_multi={_totalChurnMulti.Take()}") +
-        AddressRebase.TakeLearnReport();
+        AddressRebase.TakeLearnReport() + TakeMultiChurnReport();
+
+    // SHARPEMU_PROFILE_PERFORMANCE=1: what a draw whose user data changed in more than one used word looks like, to tell a set
+    // of pointers moving together (rebasable) from values that really change. Counts each changed-index set, whether every
+    // changed word moved by the same delta, whether they come in low/high pairs (pointers), and whether the rebase could
+    // learn every one of them.
+    private const int MultiChurnSampleWords = 16;
+    private static readonly object MultiChurnLock = new();
+    private static readonly Dictionary<string, long> MultiChurnSets = new();
+    private static long _multiChurnSameDelta, _multiChurnPairs, _multiChurnAllLearnable, _multiChurnSamples;
+
+    private static void NoteMultiChurn(ReadOnlySpan<(int Index, uint Old, uint New)> changes, int differing, AddressRebase rebase)
+    {
+        var sameDelta = true;
+        var pairs = true;
+        var learnable = true;
+        var firstDelta = changes[0].New - changes[0].Old;
+        var key = new System.Text.StringBuilder();
+        for (var index = 0; index < changes.Length; index++)
+        {
+            var change = changes[index];
+            sameDelta &= change.New - change.Old == firstDelta;
+            learnable &= rebase.IsLearnable(change.Index);
+            if (key.Length != 0) key.Append(',');
+            key.Append(change.Index);
+        }
+
+        // A pointer's high word changes rarely; low words at even indices moving alone also read as pointers.
+        for (var index = 0; index < changes.Length; index++)
+            pairs &= (changes[index].Index & 1) == 0;
+        if (differing > changes.Length) key.Append("+");
+        lock (MultiChurnLock)
+        {
+            _multiChurnSamples++;
+            if (sameDelta) _multiChurnSameDelta++;
+            if (pairs) _multiChurnPairs++;
+            if (learnable) _multiChurnAllLearnable++;
+            var text = key.ToString();
+            if (MultiChurnSets.Count < 4096 || MultiChurnSets.ContainsKey(text))
+                MultiChurnSets[text] = MultiChurnSets.GetValueOrDefault(text) + 1;
+        }
+    }
+
+    private static string TakeMultiChurnReport()
+    {
+        if (!MissDiagnosticsEnabled) return string.Empty;
+        lock (MultiChurnLock)
+        {
+            var top = string.Join(" ", MultiChurnSets.OrderByDescending(static pair => pair.Value).Take(8)
+                .Select(static pair => $"[{pair.Key}]:{pair.Value}"));
+            var report = FormattableString.Invariant(
+                $" multi_churn=samples:{_multiChurnSamples},same_delta:{_multiChurnSameDelta},even_words:{_multiChurnPairs},all_learnable:{_multiChurnAllLearnable} multi_churn_sets={top}");
+            MultiChurnSets.Clear();
+            _multiChurnSamples = _multiChurnSameDelta = _multiChurnPairs = _multiChurnAllLearnable = 0;
+            return report;
+        }
+    }
 
     private static readonly ThreadCounter _totalRevalidated = new();
     private static readonly ThreadCounter _totalRevalidateStale = new();
@@ -963,7 +1031,7 @@ public sealed partial class ResourceMaterializationCache
                 $"{(Diagnostic)index}={Interlocked.Exchange(ref DiagnosticCounts[index], 0)}"))
             : string.Empty;
         return FormattableString.Invariant(
-            $"[PERF][RESOURCE_CACHE] hits={hits} misses={misses} not_found={notFound} stale={stale} stale_unreadable={staleUnreadable} refreshes={refreshes} refused={refusals} uncacheable={uncacheable} hit_rate={(total == 0 ? 0 : hits * 100.0 / total):F1}% {RawReadPrefetch.TakeReport()}{diagnostics}") +
+            $"[PERF][RESOURCE_CACHE] hits={hits} misses={misses} not_found={notFound} stale={stale} stale_unreadable={staleUnreadable} refreshes={refreshes} refused={refusals} uncacheable={uncacheable} hit_rate={(total == 0 ? 0 : hits * 100.0 / total):F1}% verify=checked:{Interlocked.Read(ref _verifiedHits)},mismatch:{Interlocked.Read(ref _verifyMismatches)} {RawReadPrefetch.TakeReport()}{diagnostics}") +
             FormattableString.Invariant($" revalidated={_totalRevalidated.Take()} revalidate_stale={_totalRevalidateStale.Take()} revalidate_unlinked={_totalRevalidateUnlinked.Take()} stats_masked_hits={_totalStatisticsMaskedHits.Take()}") +
             TakeChurnReport() +
             TakeStaleDifferenceReport() + TakeMissReport() + TakeDetailReport();
@@ -1246,6 +1314,8 @@ public sealed partial class ResourceMaterializationCache
 
                     specialization = variant.Specialization;
                     failure = default;
+                    if (VerifyHits)
+                        return VerifyHit(plan, inputs, ref snapshot, ref specialization, out failure);
                     return true;
                 }
 
@@ -1353,12 +1423,16 @@ public sealed partial class ResourceMaterializationCache
         }
         else if (_sightings is { } sightings)
         {
-            ref var sighting = ref sightings[key & (SightingSlots - 1)];
+            // A draw whose only changes are candidate base words is recorded on its second sighting, so the
+            // rebase can learn from it; keyed on those words, a title that moves several pointers per draw
+            // never repeats a key, never records and never learns.
+            var sightingKey = RebaseSighting ? KeyOf(drawKey, inputs.UserData, learned, rebase.SightingMask) : key;
+            ref var sighting = ref sightings[sightingKey & (SightingSlots - 1)];
             NoteChurn(drawKey, inputs.UserData, learned, rebase);
-            if (sighting != key)
+            if (sighting != sightingKey)
             {
                 _outcome = MaterializeOutcome.FirstSighting;
-                sighting = key;
+                sighting = sightingKey;
                 _totalFirstSightings.Increment();
                 return MaterializeUnrecorded(plan, inputs, ref snapshot, ref specialization, out failure);
             }
@@ -1582,6 +1656,38 @@ public sealed partial class ResourceMaterializationCache
         {
             ReturnRecorder(recorder);
         }
+    }
+
+    // SHARPEMU_MATERIALIZE_VERIFY=1: every cache hit is also materialized in full and compared; a hit that differs is
+    // counted, the first ones are reported with the program, and the full result is used.
+    private static readonly bool VerifyHits = Environment.GetEnvironmentVariable("SHARPEMU_MATERIALIZE_VERIFY") == "1";
+    private static long _verifiedHits;
+    private static long _verifyMismatches;
+
+    private bool VerifyHit(ShaderResourcePlan plan, ResourceRuntimeInputs inputs, ref ResourceSnapshot snapshot,
+        ref ResourceSpecialization specialization, out ResourceMaterializationFailure failure)
+    {
+        var fullSnapshot = new ResourceSnapshot();
+        var fullSpecialization = new ResourceSpecialization();
+        if (!ResourceMaterializer.Materialize(plan, inputs, ref fullSnapshot, ref fullSpecialization, out failure))
+            return false;
+        var checkedHits = Interlocked.Increment(ref _verifiedHits);
+        if (Difference(snapshot, specialization, fullSnapshot, fullSpecialization) is { } difference)
+        {
+            var mismatches = Interlocked.Increment(ref _verifyMismatches);
+            if (mismatches <= 16 || (mismatches & (mismatches - 1)) == 0)
+                Console.Error.WriteLine(FormattableString.Invariant(
+                    $"[GPU][WARN][MATERIALIZE_VERIFY] hit differs from a full materialization: hash=0x{plan.Hash:X16} stage={plan.Stage} {difference} mismatches={mismatches} verified={checkedHits}"));
+            snapshot = fullSnapshot;
+            specialization = fullSpecialization;
+        }
+        else if ((checkedHits & 0xFFFF) == 0)
+        {
+            Console.Error.WriteLine(FormattableString.Invariant(
+                $"[GPU][INFO][MATERIALIZE_VERIFY] verified={checkedHits} mismatches={Interlocked.Read(ref _verifyMismatches)}"));
+        }
+
+        return true;
     }
 
     private bool MaterializeUnrecorded(ShaderResourcePlan plan, ResourceRuntimeInputs inputs, ref ResourceSnapshot snapshot,
