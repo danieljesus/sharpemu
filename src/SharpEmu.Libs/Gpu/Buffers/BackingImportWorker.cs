@@ -164,6 +164,8 @@ public sealed class BackingImportWorker : IDisposable
 
                 // Queued before the counters move: a reader that sees the count also finds the piece ready.
                 _pieces[index] = piece;
+                SharpEmu.Libs.Gpu.Vulkan.DeviceFaultReport.Track(piece.DeviceAddress, piece.Size,
+                    FormattableString.Invariant($"backing-piece:{index}@0x{BackingPieces.Offset(index):X}"), 0);
                 _ready.Enqueue(index);
                 Interlocked.Add(ref _bytesImported, (long)piece.Size);
                 Interlocked.Increment(ref _piecesImported);
@@ -179,6 +181,7 @@ public sealed class BackingImportWorker : IDisposable
         _thread.Join();
         foreach (var piece in _pieces.Values)
         {
+            SharpEmu.Libs.Gpu.Vulkan.DeviceFaultReport.Untrack(piece.DeviceAddress);
             piece.Dispose();
         }
 

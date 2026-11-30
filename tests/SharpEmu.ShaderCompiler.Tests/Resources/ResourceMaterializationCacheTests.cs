@@ -542,6 +542,76 @@ public sealed class ResourceMaterializationCacheTests
         Assert.True(cache.TableRefreshes >= 10, $"refreshes={cache.TableRefreshes} misses={cache.Misses}");
     }
 
+    // Two V#s: s[4:7] is allocated anew every draw, s[8:11] stays put at still.
+    private static ShaderResourcePlan TwoBufferPlan() =>
+        Extract(Program(BufferLoad(0, 4), BufferLoad(8, 8), EndProgram(16)), userDataCount: 12);
+
+    private static uint[] CoincidentConstants(int draw, uint still) =>
+        [0, 0, 0, 0, 0x10000u + (uint)draw * 0x100u, 0, 256, 0x2_0000, still, 0, 256, 0x2_0000];
+
+    // The moving base is rebased by its word, not by its value: a word that holds the same value
+    // as the moving base had in the cached draw (or will have later) must keep its own value.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(3)]
+    [InlineData(7)]
+    [InlineData(15)]
+    [InlineData(21)]
+    public void AStillBaseEqualToAMovingBaseDoesNotMoveWithIt(int coincident)
+    {
+        var plan = TwoBufferPlan();
+        var memory = new TestWordMemory();
+        var still = 0x10000u + (uint)coincident * 0x100u;
+        var cache = new ResourceMaterializationCache();
+        for (var draw = 0; draw < 24; draw++)
+        {
+            var userData = CoincidentConstants(draw, still);
+            Assert.True(RunWords(cache, plan, memory, userData, out var snapshot));
+            var expected = new ResourceSnapshot();
+            var expectedSpecialization = new ResourceSpecialization();
+            Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData, memory.Read, memory.Read), ref expected, ref expectedSpecialization));
+            Assert.Equal(expected.Buffers.Length, snapshot.Buffers.Length);
+            for (var buffer = 0; buffer < expected.Buffers.Length; buffer++)
+                Assert.Equal(expected.Buffers[buffer], snapshot.Buffers[buffer]);
+        }
+
+        Assert.True(cache.Hits > 0, $"hits={cache.Hits} misses={cache.Misses}: the rebase never ran");
+    }
+
+    // The steering V# at s[4:7] moves its scalar read with it; a second scalar read through the
+    // still pointer s[8:9] reads the same address the moving one read in an earlier draw.
+    private static ShaderResourcePlan SteeringAndStillReadPlan() =>
+        Extract(Program(ScalarLoad(0, 4, 16), ScalarLoad(8, 8, 17), Vop1(16, "VMovB32", 0, Gen5Operand.Scalar(16)),
+            Vop1(20, "VMovB32", 1, Gen5Operand.Scalar(17)), BufferStore(24, 4), EndProgram(32)),
+            userDataCount: 12);
+
+    // Reads are moved with the base word they came from: a read through a still pointer equal to a
+    // moved base keeps its address, so its constant is the one at that address.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(5)]
+    [InlineData(21)]
+    public void AReadThroughAStillPointerEqualToAMovingBaseKeepsItsAddress(int coincident)
+    {
+        var plan = SteeringAndStillReadPlan();
+        var memory = new TestWordMemory { Base = 0x10000, Words = Enumerable.Range(0, 0x1000).Select(index => (uint)index * 7 + 3).ToArray() };
+        var still = 0x10000u + (uint)coincident * 0x100u;
+        var cache = new ResourceMaterializationCache();
+        for (var draw = 0; draw < 24; draw++)
+        {
+            var userData = CoincidentConstants(draw, still);
+            Assert.True(RunWords(cache, plan, memory, userData, out var snapshot));
+            var expected = new ResourceSnapshot();
+            var expectedSpecialization = new ResourceSpecialization();
+            Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData, memory.Read, memory.Read), ref expected, ref expectedSpecialization));
+            Assert.Equal(expected.FlattenedResourceTable, snapshot.FlattenedResourceTable);
+            for (var buffer = 0; buffer < expected.Buffers.Length; buffer++)
+                Assert.Equal(expected.Buffers[buffer], snapshot.Buffers[buffer]);
+        }
+
+        Assert.True(cache.Hits + cache.TableRefreshes > 0, $"hits={cache.Hits} refreshes={cache.TableRefreshes} misses={cache.Misses}: the rebase never ran");
+    }
+
     // The V# comes from a descriptor table at s[0:1]; its constants are read through it.
     private static ShaderResourcePlan MemoryDescriptorPlan() =>
         Extract(Program(ScalarLoad(0, 0, 8, 4), ScalarBufferLoad(4, 8, 12, 4), Vop1(8, "VMovB32", 0, Gen5Operand.Scalar(12)),

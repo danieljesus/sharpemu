@@ -305,7 +305,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                 {
                     throw SubmissionScheduler.Fatal(
                         $"A shader faulted on GPU-mapped memory at 0x{faults[index]:X16} whose imported backing was in the page table before the work was recorded. " +
-                        $"scan_tick={scanTick} window_start={windowStart} journal: {PageTableJournal.Describe(faults[index])} " +
+                        $"scan_tick={scanTick} window_start={windowStart} journal: {PageTableJournal.Describe(faults[index])} {fallback!.Describe(faults[index])} " +
                         $"buffer_covers={_cache.IsRegionRegistered(faults[index], _pageSize)}");
                 }
 

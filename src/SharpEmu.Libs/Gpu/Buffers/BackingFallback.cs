@@ -124,6 +124,25 @@ public sealed class BackingFallback
         return kind;
     }
 
+    // The fallback's state for the page at address, for a fault report: the mapping's backing offset, the piece,
+    // when its entries were installed and the entry the page table should hold for the page.
+    public string Describe(ulong address)
+    {
+        if (!_registry.TryGetBackingOffset(address, out var offset))
+        {
+            return "backing=unmapped";
+        }
+
+        var index = (int)(offset / BackingPieces.PieceBytes);
+        var installed = _installedAt.TryGetValue(index, out var sequence) ? sequence.ToString(System.Globalization.CultureInfo.InvariantCulture) : "no";
+        var piece = _worker.TryGetPiece(index, out var held)
+            ? FormattableString.Invariant($"0x{held.DeviceAddress:X}+0x{held.Size:X}")
+            : _worker.IsRequested(index) ? "requested" : "none";
+        var pageOffset = offset & ~(PageBytes - 1);
+        return FormattableString.Invariant(
+            $"backing_offset=0x{offset:X} piece={index} piece_buffer={piece} installed_at={installed} install_sequence={InstallSequence} entry=0x{Entry(pageOffset):X}");
+    }
+
     public string FaultSummary() =>
         FormattableString.Invariant($"fault_pending={PendingFaults} fault_mapped={MappedFaults} fault_unmapped={UnmappedFaults}");
 

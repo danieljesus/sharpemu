@@ -934,7 +934,7 @@ public sealed partial class ResourceMaterializationCache
 
     private static string TakeChurnReport() =>
         FormattableString.Invariant($" churn_learnable={_totalChurnLearnable.Take()} churn_unlearnable={_totalChurnUnlearnable.Take()} churn_multi={_totalChurnMulti.Take()}") +
-        AddressRebase.TakeLearnReport() + TakeMultiChurnReport();
+        AddressRebase.TakeLearnReport() + TakePredictMissReport() + TakeMultiChurnReport();
 
     // SHARPEMU_PROFILE_PERFORMANCE=1: what a draw whose user data changed in more than one used word looks like, to tell a set
     // of pointers moving together (rebasable) from values that really change. Counts each changed-index set, whether every
@@ -1920,6 +1920,44 @@ public sealed partial class ResourceMaterializationCache
         _young[key] = entry;
     }
 
+    // SHARPEMU_PROFILE_PERFORMANCE=1: why a prediction gave nothing (the Unpredicted learn outcome), by step: the
+    // previous entry did not match or apply, then why its validation failed and why the rebased refresh failed.
+    private enum PredictMiss
+    {
+        Matches, AppliesTo, ValidateUnreadable, ValidateBaseMoved, ValidateDescriptor, ValidateTableOnly,
+        NoMemoryBases, RefreshNoBaseWords, RefreshUnreadable, RefreshBaseInWindow, RefreshRejectedBase,
+        RefreshDescriptor, RefreshNoBaseChange, RefreshTable, RefreshOther, Count,
+    }
+
+    private static readonly ThreadCounter[] _predictMisses = Enumerable.Range(0, (int)PredictMiss.Count).Select(_ => new ThreadCounter()).ToArray();
+    private bool _baseProbeMoved;
+    private PredictMiss _refreshFailure;
+
+    private static (ResourceSnapshot, List<(int Buffer, uint Word)>?)? NotePredictMiss(PredictMiss reason)
+    {
+        _predictMisses[(int)reason].Increment();
+        return null;
+    }
+
+    private static (ResourceSnapshot, List<(int Buffer, uint Word)>?)? NotePredictMiss(PredictMiss validation, PredictMiss refresh)
+    {
+        _predictMisses[(int)validation].Increment();
+        return NotePredictMiss(refresh);
+    }
+
+    private static string TakePredictMissReport()
+    {
+        var parts = new List<string>();
+        for (var index = 0; index < (int)PredictMiss.Count; index++)
+        {
+            var count = _predictMisses[index].Take();
+            if (count != 0)
+                parts.Add(FormattableString.Invariant($"{(PredictMiss)index}:{count}"));
+        }
+
+        return parts.Count == 0 ? string.Empty : " unpredicted=" + string.Join(",", parts);
+    }
+
     // What a hit on the previous entry would give this draw with the words in probe rebased: its
     // reads moved and its bytes unchanged, or its memory-loaded bases moved as well. Null when
     // neither path applies, which says nothing about the words.
@@ -1927,14 +1965,21 @@ public sealed partial class ResourceMaterializationCache
         ResourceRuntimeInputs inputs, ResidentGuestBytesReader residentReader, AddressRebase rebase, ulong[] probe) =>
         rebase.WithActive<(ResourceSnapshot, List<(int Buffer, uint Word)>?)?>(probe, () =>
         {
-            if (!previous.Matches(plan, inputs, probe) || !rebase.AppliesTo(previous))
-                return null;
-            if (Validate(previous, residentReader, rebase, inputs.UserData, out _))
+            if (!previous.Matches(plan, inputs, probe))
+                return NotePredictMiss(PredictMiss.Matches);
+            if (!rebase.AppliesTo(previous))
+                return NotePredictMiss(PredictMiss.AppliesTo);
+            _baseProbeMoved = false;
+            if (Validate(previous, residentReader, rebase, inputs.UserData, out var unreadable, out var descriptorChanged, out _))
                 return (rebase.Apply(WithCurrentUserData(previous.Snapshot, inputs.UserData), inputs.UserData), null);
-            if (rebase.HasLearnableMemoryBases &&
-                TryRebaseRefresh(previous, plan, inputs, residentReader, rebase, out var snapshot, out var patches))
+            var validation = unreadable ? PredictMiss.ValidateUnreadable : _baseProbeMoved ? PredictMiss.ValidateBaseMoved
+                : descriptorChanged ? PredictMiss.ValidateDescriptor : PredictMiss.ValidateTableOnly;
+            if (!rebase.HasLearnableMemoryBases)
+                return NotePredictMiss(validation, PredictMiss.NoMemoryBases);
+            _refreshFailure = PredictMiss.RefreshOther;
+            if (TryRebaseRefresh(previous, plan, inputs, residentReader, rebase, out var snapshot, out var patches))
                 return (snapshot, patches);
-            return null;
+            return NotePredictMiss(validation, _refreshFailure);
         });
 
     // Its own method: a lambda in MaterializeCore that captured the parameters made every call,
@@ -2095,7 +2140,10 @@ public sealed partial class ResourceMaterializationCache
         snapshot = null!;
         patches = null!;
         if (entry.BaseWordBuffers is not { } map)
+        {
+            _refreshFailure = PredictMiss.RefreshNoBaseWords;
             return false;
+        }
         var userData = inputs.UserData;
         // The words read here are compared and copied, never kept, so the buffers are reused.
         if (_rebaseCurrent.Length < entry.Bytes.Length)
@@ -2111,7 +2159,10 @@ public sealed partial class ResourceMaterializationCache
                 continue;
             moved[index] = rebase.MoveRead(entry, userData, entry.RangeAddresses[index], entry.RangeLengths[index]);
             if (!residentReader(moved[index], current.AsSpan(entry.RangeOffsets[index], entry.RangeLengths[index]), entry.RangeClean[index]))
+            {
+                _refreshFailure = PredictMiss.RefreshUnreadable;
                 return false;
+            }
         }
 
         // The new base of each buffer whose base word changed, from the ranges read so far. A base
@@ -2122,7 +2173,10 @@ public sealed partial class ResourceMaterializationCache
         foreach (var (range, rangeOffset) in entry.BaseWordProbes ??= BaseWordProbesOf(entry))
         {
             if (windowed[range] != NoBase)
+            {
+                _refreshFailure = PredictMiss.RefreshBaseInWindow;
                 return false;
+            }
             var offset = entry.RangeOffsets[range] + rangeOffset;
             var now = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(current.AsSpan(offset));
             if (now != System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(entry.Bytes.AsSpan(offset)))
@@ -2141,7 +2195,10 @@ public sealed partial class ResourceMaterializationCache
                     newBase = word;
             moved[index] = entry.RangeAddresses[index] - oldBase + newBase;
             if (!residentReader(moved[index], current.AsSpan(entry.RangeOffsets[index], entry.RangeLengths[index]), entry.RangeClean[index]))
+            {
+                _refreshFailure = PredictMiss.RefreshUnreadable;
                 return false;
+            }
         }
 
         List<(int Buffer, uint Word)>? found = null;
@@ -2163,18 +2220,27 @@ public sealed partial class ResourceMaterializationCache
                 if (buffer >= 0)
                 {
                     if (rebase.IsRejectedMemoryBase(buffer))
+                    {
+                        _refreshFailure = PredictMiss.RefreshRejectedBase;
                         return false;
+                    }
                     (found ??= new()).Add((buffer, now));
                 }
                 else if (!entry.WordTableOnly[word])
+                {
+                    _refreshFailure = PredictMiss.RefreshDescriptor;
                     return false;
+                }
                 else
                     constantsOutsideWindows |= windowed[index] == NoBase;
             }
         }
 
         if (found is null)
+        {
+            _refreshFailure = PredictMiss.RefreshNoBaseChange;
             return false;
+        }
         var patched = rebase.PatchMemoryBases(rebase.Apply(WithCurrentUserData(entry.Snapshot, userData), userData), found);
         // A changed constant outside the windows is still copied when every slot is a direct load:
         // each slot's word is then the dword at its own address, which this draw has just read.
@@ -2207,6 +2273,7 @@ public sealed partial class ResourceMaterializationCache
 
         if (plan.TableReads.Count != 0)
         {
+            _refreshFailure = PredictMiss.RefreshTable;
             if (!entry.TableRefreshable)
                 return false;
             var windows = new List<(ulong Start, ulong Size)>(found.Count);
@@ -2323,7 +2390,10 @@ public sealed partial class ResourceMaterializationCache
                 var address = rebase.MoveRead(entry, userData, entry.RangeAddresses[range], entry.RangeLengths[range]) + (ulong)offset;
                 if (residentReader(address, word, entry.RangeClean[range]) &&
                     !word.SequenceEqual(entry.Bytes.AsSpan(entry.RangeOffsets[range] + offset, sizeof(uint))))
+                {
+                    _baseProbeMoved = true;
                     return false;
+                }
             }
         }
 
