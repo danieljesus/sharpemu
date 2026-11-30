@@ -304,7 +304,9 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                 if (kind == DeviceAddressFaultKind.Mapped && StrictDeviceAddress)
                 {
                     throw SubmissionScheduler.Fatal(
-                        $"A shader faulted on GPU-mapped memory at 0x{faults[index]:X16} whose imported backing was in the page table before the work was recorded.");
+                        $"A shader faulted on GPU-mapped memory at 0x{faults[index]:X16} whose imported backing was in the page table before the work was recorded. " +
+                        $"scan_tick={scanTick} window_start={windowStart} journal: {PageTableJournal.Describe(faults[index])} " +
+                        $"buffer_covers={_cache.IsRegionRegistered(faults[index], _pageSize)}");
                 }
 
                 if (reported <= 16 || (reported & (reported - 1)) == 0)

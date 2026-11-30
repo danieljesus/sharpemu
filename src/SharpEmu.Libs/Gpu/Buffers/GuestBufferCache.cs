@@ -2832,6 +2832,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 addresses[page] = buffer.DeviceAddress + (page << CachingPageBits);
             }
 
+            PageTableJournal.Note(first, addresses, _scheduler.CurrentTick, "buffer-insert");
             WriteDataBuffer(_bdaPageTable, first * sizeof(ulong), MemoryMarshal.AsBytes<ulong>(addresses));
         }
         else
@@ -2849,6 +2850,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             else
             {
                 _bdaPageTable.Fill(first * sizeof(ulong), sizePages * sizeof(ulong), 0);
+                if (PageTableJournal.Enabled) PageTableJournal.Note(first, new ulong[sizePages], _scheduler.CurrentTick, "buffer-remove");
             }
         }
     }

@@ -94,6 +94,7 @@ public sealed unsafe partial class GuestBufferCache
         var bytes = MemoryMarshal.AsBytes(entries);
         // The bind completes here, on the host, before the write below is recorded or submitted.
         _sparseTable?.Cover(firstPage * sizeof(ulong), (ulong)bytes.Length);
+        PageTableJournal.Note(firstPage, entries, _scheduler.CurrentTick, "fallback");
         WriteDataBuffer(_bdaPageTable, firstPage * sizeof(ulong), bytes);
     }
 }
