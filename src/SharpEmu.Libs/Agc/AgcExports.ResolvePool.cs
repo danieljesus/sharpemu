@@ -102,7 +102,7 @@ public static partial class AgcExports
             _deferredSerialReasons.TryRemove(reason.Key, out _);
         }
 
-        return FormattableString.Invariant($"[PERF][RESOLVE_POOL] deferred={Interlocked.Exchange(ref _deferredDraws, 0)} held={Interlocked.Exchange(ref _deferredHeld, 0)} valid={Interlocked.Exchange(ref _deferredValid, 0)} invalid={Interlocked.Exchange(ref _deferredInvalid, 0)} ") +
+        return FormattableString.Invariant($"[PERF][RESOLVE_POOL] deferred={Interlocked.Exchange(ref _deferredDraws, 0)} held={Interlocked.Exchange(ref _deferredHeld, 0)}{CommandStreamTranslation.TakeHeldReport()} valid={Interlocked.Exchange(ref _deferredValid, 0)} invalid={Interlocked.Exchange(ref _deferredInvalid, 0)} ") +
             FormattableString.Invariant($"join_wait_ms={Interlocked.Exchange(ref _deferredJoinWaitTicks, 0) * 1000.0 / Stopwatch.Frequency:F1} serial_ms={Interlocked.Exchange(ref _deferredSerialTicks, 0) * 1000.0 / Stopwatch.Frequency:F1} ") +
             FormattableString.Invariant($"shadow_reads={Interlocked.Exchange(ref _workerShadowReads, 0)} spilled={Interlocked.Exchange(ref _deferredSpilled, 0)} ") +
             FormattableString.Invariant($"shadow_sources=dispatch:{Interlocked.Exchange(ref _workerShadowSources[0], 0)},fill:{Interlocked.Exchange(ref _workerShadowSources[1], 0)},copy:{Interlocked.Exchange(ref _workerShadowSources[2], 0)} ") +
@@ -135,8 +135,15 @@ public static partial class AgcExports
             }
 
             Interlocked.Increment(ref _deferredHeld);
+            // Why it is held: the pair was never resolved, the registrations moved since it was, or it writes memory.
+            Interlocked.Increment(ref _heldWhy[known == default ? 0 : known.Registrations != ShaderHeaderRegistry.Registrations ? 1 : 2]);
             return false;
         }
+
+        private static readonly long[] _heldWhy = new long[3];
+
+        internal static string TakeHeldReport() => FormattableString.Invariant(
+            $" held_why=unknown:{Interlocked.Exchange(ref _heldWhy[0], 0)},registrations:{Interlocked.Exchange(ref _heldWhy[1], 0)},writes:{Interlocked.Exchange(ref _heldWhy[2], 0)}");
 
         private void LearnDrawWrites(ResolvedDraw record)
         {
