@@ -11,6 +11,7 @@ namespace SharpEmu.Libs.Gpu.GpuCommands;
 public sealed partial class GpuCommandInterpreter
 {
     private const int TicketScanChunkDwords = 256;
+    private static readonly bool TicketScanPassesFences = Environment.GetEnvironmentVariable("SHARPEMU_TICKET_SCAN_PASS") == "1";
     private const uint TicketTableEntries = 512;
 
     // The compute registers, through the last compute user scalar: the only ones a prediction reads.
@@ -39,8 +40,11 @@ public sealed partial class GpuCommandInterpreter
         catch (TicketScanStop)
         {
             // A register write the shadow cannot apply ends the prediction; the dispatch that makes it reports it.
+            tickets.NoteScanStop("register_write");
             stopped = true;
         }
+
+        tickets.NoteScanStop(stopped ? null : "own_limit", count);
 
         tickets.EndScan(this, packet.PacketAddress, found.AsSpan(0, count), stopped);
     }
@@ -51,7 +55,7 @@ public sealed partial class GpuCommandInterpreter
     {
         if (packet.Remaining <= packet.Length)
         {
-            return true;
+            { tickets.NoteScanStop("nothing_after"); return true; }
         }
 
         var start = packet.PacketAddress + (ulong)packet.Length * sizeof(uint);
@@ -71,7 +75,7 @@ public sealed partial class GpuCommandInterpreter
         {
             if (!EnsureTicketWords(start, words, ref read, position + 1, available))
             {
-                return true;
+                { tickets.NoteScanStop("read_fail"); return true; }
             }
 
             var header = words[position];
@@ -84,7 +88,7 @@ public sealed partial class GpuCommandInterpreter
             var length = (int)PacketHeader.Length(header);
             if (header == 0 || length < 2)
             {
-                return true;
+                { tickets.NoteScanStop("bad_header"); return true; }
             }
 
             if (length > available - position)
@@ -94,7 +98,7 @@ public sealed partial class GpuCommandInterpreter
 
             if (!EnsureTicketWords(start, words, ref read, position + length, available) || PacketHeader.IsPredicated(header))
             {
-                return true;
+                { tickets.NoteScanStop("read_fail_or_predicated"); return true; }
             }
 
             var opcode = PacketHeader.Opcode(header);
@@ -108,7 +112,7 @@ public sealed partial class GpuCommandInterpreter
                 {
                     if (offset >= RegisterBankLayout.ShaderRegisterCount || values > RegisterBankLayout.ShaderRegisterCount - offset)
                     {
-                        return true;
+                        { tickets.NoteScanStop("shader_reg_range"); return true; }
                     }
 
                     // Only the compute registers of the run reach the shadow: a graphics stage register cannot change a
@@ -121,7 +125,7 @@ public sealed partial class GpuCommandInterpreter
                         var written = payload.Slice(1 + (int)(first - offset), (int)(end - first));
                         if (RegisterWriteTable.WriteShaderPacket(shadow, in context, first, written) != (uint)written.Length)
                         {
-                            return true;
+                            { tickets.NoteScanStop("shader_reg_write"); return true; }
                         }
                     }
                 }
@@ -130,7 +134,7 @@ public sealed partial class GpuCommandInterpreter
             {
                 if (length != 5 || !ScanShaderRegisterTable(shadow, address, (payload[0] & 0xFFFF_FFFCu) | ((ulong)payload[1] << 32), payload[3] & 0x3FFFu))
                 {
-                    return true;
+                    { tickets.NoteScanStop("indirect_reg_table"); return true; }
                 }
             }
             else if (opcode == PacketOpcode.Nop)
@@ -140,7 +144,7 @@ public sealed partial class GpuCommandInterpreter
                 {
                     if (length < 4 || !ScanShaderRegisterTable(shadow, address, Address(payload[1], payload[2]), payload[0]))
                     {
-                        return true;
+                        { tickets.NoteScanStop("reg_table"); return true; }
                     }
                 }
                 else if (custom == PacketCustomCode.Zero && !payload.IsEmpty && (payload[0] & 0xFFFF_0000u) == MarkerMagic)
@@ -149,19 +153,22 @@ public sealed partial class GpuCommandInterpreter
                     // property no register write reads.
                     if (MarkerHasSideEffect(payload[0] & 0xFFFu))
                     {
-                        return true;
+                        { tickets.NoteScanStop("marker_side_effect"); return true; }
                     }
                 }
                 else if (!(custom is PacketCustomCode.Zero or PacketCustomCode.PushMarker or PacketCustomCode.PopMarker or PacketCustomCode.AcquireMemory or
-                    PacketCustomCode.WriteData))
+                    PacketCustomCode.WriteData) && !(TicketScanPassesFences && custom == PacketCustomCode.ReleaseMemory))
                 {
                     // An acquire is a GPU ordering point and a write-data writes memory only: neither changes a register, and a
                     // ticket checks its reads when it is taken.
-                    return true;
+                    { tickets.NoteScanStop("nop_custom_" + custom); return true; }
                 }
             }
-            else if (opcode is PacketOpcode.EventWrite or PacketOpcode.WriteData)
+            else if (opcode is PacketOpcode.EventWrite or PacketOpcode.WriteData ||
+                (TicketScanPassesFences && opcode == PacketOpcode.DispatchIndirect && length is 3 or 4))
             {
+                // SHARPEMU_TICKET_SCAN_PASS=1 (opt-in: in the GTA VI prison it requested more tickets but served none more): a release-memory fence and an indirect dispatch
+                // change no compute register either; what they write is caught when a ticket's reads are checked.
                 // Events order GPU work and change no register; a dispatch's ticket checks its reads when it is taken.
             }
             else if (opcode == PacketOpcode.DispatchDirect && length == 5)
@@ -173,7 +180,7 @@ public sealed partial class GpuCommandInterpreter
                     runAddress = compute;
                     if (runLength >= 3 && _runs!.WouldDefer(shadow.Shader.Compute, payload[3]))
                     {
-                        return true;
+                        { tickets.NoteScanStop("deferred_run"); return true; }
                     }
                 }
 
@@ -189,13 +196,14 @@ public sealed partial class GpuCommandInterpreter
             }
             else
             {
+                tickets.NoteScanStop(opcode.ToString());
                 return true;
             }
 
             position += length;
         }
 
-        return (uint)position >= remaining;
+        { var ended = (uint)position >= remaining; if (ended) tickets.NoteScanStop("end_of_buffer"); return ended; }
     }
 
     // Reads the command words up to needed, in chunks, so a scan that stops early reads little.

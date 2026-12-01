@@ -275,6 +275,39 @@ public sealed class ComputeTickets : IDisposable
         return ticket;
     }
 
+    // SHARPEMU_PROFILE_PERFORMANCE=1: where the scans stopped (the packet opcode a scan could not pass, or why else) and
+    // how many tickets each kind of stop left requested.
+    private static readonly bool ScanStopsEnabled = Environment.GetEnvironmentVariable("SHARPEMU_PROFILE_PERFORMANCE") == "1";
+    private readonly ConcurrentDictionary<string, long> _scanStops = new();
+    private string? _scanStop;
+
+    internal void NoteScanStop(string reason)
+    {
+        if (ScanStopsEnabled)
+            _scanStop ??= reason;
+    }
+
+    internal void NoteScanStop(string? limit, int found)
+    {
+        if (!ScanStopsEnabled)
+            return;
+        var reason = limit ?? _scanStop ?? "other";
+        _scanStop = null;
+        _scanStops.AddOrUpdate(reason, 1, (_, count) => count + 1);
+        _scanStops.AddOrUpdate(reason + "#found", found, (_, count) => count + found);
+    }
+
+    private string TakeScanStops()
+    {
+        if (_scanStops.IsEmpty)
+            return string.Empty;
+        var parts = new List<string>();
+        foreach (var key in _scanStops.Keys.Order())
+            if (_scanStops.TryRemove(key, out var count))
+                parts.Add(FormattableString.Invariant($"{key}:{count}"));
+        return " scan_stops=" + string.Join(",", parts);
+    }
+
     internal void NoteVerify(bool same)
     {
         Interlocked.Increment(ref Verified);
@@ -363,7 +396,7 @@ public sealed class ComputeTickets : IDisposable
         }
 
         return FormattableString.Invariant(
-            $"[PERF][TICKETS] requested={Interlocked.Exchange(ref tickets.Requested, 0)} served={Interlocked.Exchange(ref tickets.Served, 0)} not_ready={Interlocked.Exchange(ref tickets.NotReady, 0)} no_ticket={Interlocked.Exchange(ref tickets.NoTicket, 0)} unused={Interlocked.Exchange(ref tickets.Unused, 0)} refused={Interlocked.Exchange(ref tickets.Refused, 0)} verified={Interlocked.Exchange(ref tickets.Verified, 0)} mismatches={Interlocked.Exchange(ref tickets.Mismatches, 0)}");
+            $"[PERF][TICKETS] requested={Interlocked.Exchange(ref tickets.Requested, 0)} served={Interlocked.Exchange(ref tickets.Served, 0)} not_ready={Interlocked.Exchange(ref tickets.NotReady, 0)} no_ticket={Interlocked.Exchange(ref tickets.NoTicket, 0)} unused={Interlocked.Exchange(ref tickets.Unused, 0)} refused={Interlocked.Exchange(ref tickets.Refused, 0)} verified={Interlocked.Exchange(ref tickets.Verified, 0)} mismatches={Interlocked.Exchange(ref tickets.Mismatches, 0)}{tickets.TakeScanStops()}");
     }
 
     public void Dispose()
