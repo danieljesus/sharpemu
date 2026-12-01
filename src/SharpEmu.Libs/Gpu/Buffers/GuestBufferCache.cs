@@ -419,6 +419,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         if (isWritten)
         {
             buffer.NoteGpuWrite(buffer.Offset(guestAddress), size);
+            NoteWrittenBinding(guestAddress, size, traceShaderHash, isTexelBuffer);
             if (Diagnostics.DccWriterTrace.Enabled)
             {
                 if (traceShaderHash != 0)
@@ -947,6 +948,35 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     }
 
     public bool HasGpuDirtyPages(ulong guestAddress, ulong size) => _tracker.HasGpuDirtyPages(guestAddress, size);
+
+    // SHARPEMU_PROFILE_PERFORMANCE=1: the latest writable bindings (range, program, texel), so a read that finds GPU-dirty
+    // bytes can tell which binding marked them.
+    private static readonly bool WrittenBindingsEnabled = Environment.GetEnvironmentVariable("SHARPEMU_PROFILE_PERFORMANCE") == "1";
+    private const int WrittenBindingRing = 1 << 14;
+    private static readonly (ulong Address, ulong Size, ulong Program, bool Texel)[] WrittenBindings = new (ulong, ulong, ulong, bool)[WrittenBindingRing];
+    private static long _writtenBindingCursor;
+
+    private static void NoteWrittenBinding(ulong address, ulong size, ulong program, bool texel)
+    {
+        if (!WrittenBindingsEnabled)
+            return;
+        var slot = (int)((Interlocked.Increment(ref _writtenBindingCursor) - 1) & (WrittenBindingRing - 1));
+        WrittenBindings[slot] = (address, size, program, texel);
+    }
+
+    // The newest writable binding that covers address: "program:size_kib:offset_kib" (offset of address in it), or "none".
+    public static string DescribeWrittenBinding(ulong address)
+    {
+        var cursor = Interlocked.Read(ref _writtenBindingCursor);
+        for (var back = 1L; back <= Math.Min(cursor, WrittenBindingRing); back++)
+        {
+            var (start, size, program, texel) = WrittenBindings[(int)((cursor - back) & (WrittenBindingRing - 1))];
+            if (address >= start && address - start < size)
+                return FormattableString.Invariant($"{program:X16}:{size >> 10}k:{(address - start) >> 10}k{(texel ? ":texel" : string.Empty)}");
+        }
+
+        return "none";
+    }
 
     public bool HasGpuDirtyBytes(ulong guestAddress, ulong size)
     {

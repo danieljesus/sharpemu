@@ -345,6 +345,11 @@ public sealed partial class GpuCommandInterpreter
 
         Interlocked.Increment(ref _behindDirty);
         Interlocked.Add(ref _behindDirtyTicks, ticks);
+        var writer = SharpEmu.Libs.Gpu.Buffers.GuestBufferCache.DescribeWrittenBinding(address);
+        lock (_behindWriters)
+        {
+            _behindWriters[writer] = _behindWriters.GetValueOrDefault(writer) + 1;
+        }
         if (before is not null)
         {
             var after = new byte[bytes];
@@ -357,12 +362,23 @@ public sealed partial class GpuCommandInterpreter
 
     private static readonly bool BehindReadDiagnostics = Environment.GetEnvironmentVariable("SHARPEMU_PROFILE_PERFORMANCE") == "1";
     private static long _behindClean, _behindCleanTicks, _behindDirty, _behindDirtyTicks, _behindUnchanged, _behindChanged;
+    private static readonly Dictionary<string, long> _behindWriters = new();
+
+    private static string TakeBehindWriters()
+    {
+        lock (_behindWriters)
+        {
+            var top = string.Join("|", _behindWriters.OrderByDescending(pair => pair.Value).Take(6).Select(pair => $"{pair.Key}={pair.Value}"));
+            _behindWriters.Clear();
+            return top;
+        }
+    }
 
     public static string TakeBehindReadReport()
     {
         static double Ms(long ticks) => ticks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
         return FormattableString.Invariant(
-            $" ib_reads=clean:{Interlocked.Exchange(ref _behindClean, 0)}/{Ms(Interlocked.Exchange(ref _behindCleanTicks, 0)):F1}ms,dirty:{Interlocked.Exchange(ref _behindDirty, 0)}/{Ms(Interlocked.Exchange(ref _behindDirtyTicks, 0)):F1}ms,unchanged:{Interlocked.Exchange(ref _behindUnchanged, 0)},changed:{Interlocked.Exchange(ref _behindChanged, 0)}");
+            $" ib_writers={TakeBehindWriters()} ib_reads=clean:{Interlocked.Exchange(ref _behindClean, 0)}/{Ms(Interlocked.Exchange(ref _behindCleanTicks, 0)):F1}ms,dirty:{Interlocked.Exchange(ref _behindDirty, 0)}/{Ms(Interlocked.Exchange(ref _behindDirtyTicks, 0)):F1}ms,unchanged:{Interlocked.Exchange(ref _behindUnchanged, 0)},changed:{Interlocked.Exchange(ref _behindChanged, 0)}");
     }
 
     public void Suspend() => RequireExecution().Suspended = true;
