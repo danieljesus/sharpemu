@@ -1925,8 +1925,10 @@ public sealed partial class ResourceMaterializationCache
     private enum PredictMiss
     {
         Matches, AppliesTo, ValidateUnreadable, ValidateBaseMoved, ValidateDescriptor, ValidateTableOnly,
-        NoMemoryBases, RefreshNoBaseWords, RefreshUnreadable, RefreshBaseInWindow, RefreshRejectedBase,
-        RefreshDescriptor, RefreshNoBaseChange, RefreshTable, RefreshOther, Count,
+        NoMemoryBases, RefreshNoBaseWords, RefreshUnreadable, RefreshBaseCycle, RefreshBaseTooDeep, RefreshRejectedBase,
+        RefreshDescriptor, RefreshNoBaseChange, RefreshTable, RefreshOther,
+        // Not a miss: a refresh that went through chained bases (counted whether or not it then succeeds).
+        ChainedLevels, Count,
     }
 
     private static readonly ThreadCounter[] _predictMisses = Enumerable.Range(0, (int)PredictMiss.Count).Select(_ => new ThreadCounter()).ToArray();
@@ -2104,6 +2106,11 @@ public sealed partial class ResourceMaterializationCache
     private byte[] _rebaseCurrent = [];
     private ulong[] _rebaseMoved = [];
     private readonly List<(int Buffer, uint Word)> _rebaseBases = new();
+    private bool[] _rebaseRead = [];
+    private bool[] _rebaseKnown = [];
+    // Rounds of a rebased refresh: the first reads what user data places, each later one the windows of the
+    // bases found in the round before. Four rounds resolve three levels of memory bases.
+    private const int MaxBaseLevels = 4;
 
     // Per recorded range: the memory-based buffer whose window wholly holds it, or NoBase. Such a
     // range is read only once the buffer's base is known: it moves with the base.
@@ -2153,50 +2160,98 @@ public sealed partial class ResourceMaterializationCache
         var current = _rebaseCurrent;
         var moved = _rebaseMoved;
         var windowed = entry.RangeWindows ??= RangeWindowsOf(entry, rebase);
-        for (var index = 0; index < entry.RangeAddresses.Length; index++)
-        {
-            if (windowed[index] != NoBase)
-                continue;
-            moved[index] = rebase.MoveRead(entry, userData, entry.RangeAddresses[index], entry.RangeLengths[index]);
-            if (!residentReader(moved[index], current.AsSpan(entry.RangeOffsets[index], entry.RangeLengths[index]), entry.RangeClean[index]))
-            {
-                _refreshFailure = PredictMiss.RefreshUnreadable;
-                return false;
-            }
-        }
-
-        // The new base of each buffer whose base word changed, from the ranges read so far. A base
-        // word inside a moving window would need its own base first; such an entry is not rebased.
         var rangeCount = entry.RangeAddresses.Length;
+        var probes = entry.BaseWordProbes ??= BaseWordProbesOf(entry);
+        if (_rebaseRead.Length < rangeCount)
+            _rebaseRead = new bool[Math.Max(rangeCount, _rebaseRead.Length * 2)];
+        if (_rebaseKnown.Length < entry.Snapshot.Buffers.Length)
+            _rebaseKnown = new bool[Math.Max(entry.Snapshot.Buffers.Length, _rebaseKnown.Length * 2)];
+        var read = _rebaseRead.AsSpan(0, rangeCount);
+        var known = _rebaseKnown.AsSpan(0, entry.Snapshot.Buffers.Length);
+        read.Clear();
+        // A buffer's base is known once the range holding its base word has been read at its new
+        // place; a buffer with no base word in memory keeps its base.
+        known.Fill(true);
+        foreach (var (range, rangeOffset) in probes)
+            known[map[(entry.RangeOffsets[range] + rangeOffset) / sizeof(uint)]] = false;
         var bases = _rebaseBases;
         bases.Clear();
-        foreach (var (range, rangeOffset) in entry.BaseWordProbes ??= BaseWordProbesOf(entry))
+        // Bases can chain: a pointer in user data moves a table, the table holds the base word of
+        // another buffer, whose window holds further ranges. Each level reads the ranges whose
+        // window base is known, then takes the base words those ranges hold, at their new place:
+        // an inner base is always read again, never moved by its value.
+        var chained = false;
+        for (var level = 0; ; level++)
         {
-            if (windowed[range] != NoBase)
+            var pending = false;
+            var progressed = false;
+            for (var index = 0; index < rangeCount; index++)
             {
-                _refreshFailure = PredictMiss.RefreshBaseInWindow;
+                if (read[index])
+                    continue;
+                var buffer = windowed[index];
+                if (buffer == NoBase)
+                {
+                    moved[index] = rebase.MoveRead(entry, userData, entry.RangeAddresses[index], entry.RangeLengths[index]);
+                }
+                else
+                {
+                    if (!known[buffer])
+                    {
+                        pending = true;
+                        continue;
+                    }
+
+                    var oldBase = entry.Snapshot.Buffers[buffer][0];
+                    var newBase = oldBase;
+                    foreach (var (changed, word) in bases)
+                        if (changed == buffer)
+                            newBase = word;
+                    moved[index] = entry.RangeAddresses[index] - oldBase + newBase;
+                }
+
+                if (!residentReader(moved[index], current.AsSpan(entry.RangeOffsets[index], entry.RangeLengths[index]), entry.RangeClean[index]))
+                {
+                    _refreshFailure = PredictMiss.RefreshUnreadable;
+                    return false;
+                }
+
+                read[index] = true;
+                progressed = true;
+            }
+
+            foreach (var (range, rangeOffset) in probes)
+            {
+                if (!read[range])
+                    continue;
+                var offset = entry.RangeOffsets[range] + rangeOffset;
+                var buffer = map[offset / sizeof(uint)];
+                if (known[buffer])
+                    continue;
+                known[buffer] = true;
+                progressed = true;
+                chained |= windowed[range] != NoBase;
+                var now = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(current.AsSpan(offset));
+                if (now != System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(entry.Bytes.AsSpan(offset)))
+                    bases.Add((buffer, now));
+            }
+
+            if (!pending)
+            {
+                if (chained)
+                    _predictMisses[(int)PredictMiss.ChainedLevels].Increment();
+                break;
+            }
+
+            if (!progressed)
+            {
+                _refreshFailure = PredictMiss.RefreshBaseCycle;
                 return false;
             }
-            var offset = entry.RangeOffsets[range] + rangeOffset;
-            var now = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(current.AsSpan(offset));
-            if (now != System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(entry.Bytes.AsSpan(offset)))
-                bases.Add((map[offset / sizeof(uint)], now));
-        }
 
-        for (var index = 0; index < rangeCount; index++)
-        {
-            var buffer = windowed[index];
-            if (buffer == NoBase)
-                continue;
-            var oldBase = entry.Snapshot.Buffers[buffer][0];
-            var newBase = oldBase;
-            foreach (var (changed, word) in bases)
-                if (changed == buffer)
-                    newBase = word;
-            moved[index] = entry.RangeAddresses[index] - oldBase + newBase;
-            if (!residentReader(moved[index], current.AsSpan(entry.RangeOffsets[index], entry.RangeLengths[index]), entry.RangeClean[index]))
+            if (level + 1 >= MaxBaseLevels)
             {
-                _refreshFailure = PredictMiss.RefreshUnreadable;
+                _refreshFailure = PredictMiss.RefreshBaseTooDeep;
                 return false;
             }
         }
