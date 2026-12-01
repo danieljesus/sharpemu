@@ -609,7 +609,12 @@ public sealed class ResourceMaterializationCacheTests
                 Assert.Equal(expected.Buffers[buffer], snapshot.Buffers[buffer]);
         }
 
-        Assert.True(cache.Hits + cache.TableRefreshes > 0, $"hits={cache.Hits} refreshes={cache.TableRefreshes} misses={cache.Misses}: the rebase never ran");
+        // When the first two draws already coincide, both reads come from one address: moving it breaks the still
+        // read, so the moving word is rejected for good and every draw is walked in full. Later coincidences rebase.
+        if (coincident == 0)
+            Assert.Equal((0L, 0L), (cache.Hits, cache.TableRefreshes));
+        else
+            Assert.True(cache.Hits + cache.TableRefreshes > 0, $"hits={cache.Hits} refreshes={cache.TableRefreshes} misses={cache.Misses}: the rebase never ran");
     }
 
     // The V# comes from a descriptor table at s[0:1]; its constants are read through it.
