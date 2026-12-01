@@ -420,6 +420,14 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         {
             buffer.NoteGpuWrite(buffer.Offset(guestAddress), size);
             NoteWrittenBinding(guestAddress, size, traceShaderHash, isTexelBuffer);
+            if (WrittenBindingsEnabled && size >= BigBindingBytes)
+            {
+                Interlocked.Increment(ref BigBinds);
+                if (!_gpuModifiedRanges.Contains(guestAddress, size))
+                    Interlocked.Increment(ref BigAdds);
+                LastBigBinding = (guestAddress, size, _scheduler.CurrentTick);
+                _completedTickSource ??= () => _scheduler.CompletedTick;
+            }
             if (Diagnostics.DccWriterTrace.Enabled)
             {
                 if (traceShaderHash != 0)
@@ -955,6 +963,43 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private const int WrittenBindingRing = 1 << 14;
     private static readonly (ulong Address, ulong Size, ulong Program, bool Texel)[] WrittenBindings = new (ulong, ulong, ulong, bool)[WrittenBindingRing];
     private static long _writtenBindingCursor;
+
+    // A writable binding this large marks its whole range GPU-written; these show whether narrowing it to the pages the
+    // shader stored to could pay: how often it is bound, how often that adds to the modified ranges, and how many stored
+    // pages the fault scan reports inside it.
+    public const ulong BigBindingBytes = 64UL << 20;
+    public static long BigBinds, BigAdds, StoredInBig, StoredTotal, DirtyReadsAfterDone, DirtyReadsInFlight, DirtyReadsOutside;
+    public static (ulong Address, ulong Size, ulong Tick) LastBigBinding;
+    private static Func<ulong>? _completedTickSource;
+
+    // For a read that found GPU-dirty bytes: whether it lies in the last large writable binding and that binding's work
+    // had completed by then.
+    public static void NoteDirtyReadAgainstBigBinding(ulong address)
+    {
+        var (start, size, tick) = LastBigBinding;
+        if (size == 0 || address < start || address - start >= size)
+            Interlocked.Increment(ref DirtyReadsOutside);
+        else if (_completedTickSource is { } completed && completed() >= tick)
+            Interlocked.Increment(ref DirtyReadsAfterDone);
+        else
+            Interlocked.Increment(ref DirtyReadsInFlight);
+    }
+
+    public static void NoteStoredPages(List<ulong> pages)
+    {
+        if (!WrittenBindingsEnabled || pages.Count == 0)
+            return;
+        var (start, size, _) = LastBigBinding;
+        var inside = 0;
+        foreach (var page in pages)
+            if (size != 0 && page >= start && page - start < size)
+                inside++;
+        Interlocked.Add(ref StoredTotal, pages.Count);
+        Interlocked.Add(ref StoredInBig, inside);
+    }
+
+    public static string TakeBigBindingReport() => FormattableString.Invariant(
+        $" big=binds:{Interlocked.Exchange(ref BigBinds, 0)},adds:{Interlocked.Exchange(ref BigAdds, 0)} stored=in_big:{Interlocked.Exchange(ref StoredInBig, 0)}/{Interlocked.Exchange(ref StoredTotal, 0)} dirty_ib=after_done:{Interlocked.Exchange(ref DirtyReadsAfterDone, 0)},in_flight:{Interlocked.Exchange(ref DirtyReadsInFlight, 0)},outside:{Interlocked.Exchange(ref DirtyReadsOutside, 0)}");
 
     private static void NoteWrittenBinding(ulong address, ulong size, ulong program, bool texel)
     {

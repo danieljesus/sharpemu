@@ -344,6 +344,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                         $"device-address-fault-prepared scan_tick={scanTick} submission_tick={_scheduler.CurrentTick} registered={_cache.IsRegionRegistered(start, size)}");
             });
             // After the fault pages: their buffers exist by now, so a stored page of one is not counted lost.
+            GuestBufferCache.NoteStoredPages(_storedPages);
             _cache.NoteBufferStores(_storedPages, _pageSize);
             _faultAreas[area] = 0;
         });

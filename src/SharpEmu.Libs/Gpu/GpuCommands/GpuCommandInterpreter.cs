@@ -346,6 +346,7 @@ public sealed partial class GpuCommandInterpreter
         Interlocked.Increment(ref _behindDirty);
         Interlocked.Add(ref _behindDirtyTicks, ticks);
         var writer = SharpEmu.Libs.Gpu.Buffers.GuestBufferCache.DescribeWrittenBinding(address);
+        SharpEmu.Libs.Gpu.Buffers.GuestBufferCache.NoteDirtyReadAgainstBigBinding(address);
         lock (_behindWriters)
         {
             _behindWriters[writer] = _behindWriters.GetValueOrDefault(writer) + 1;
@@ -377,7 +378,7 @@ public sealed partial class GpuCommandInterpreter
     public static string TakeBehindReadReport()
     {
         static double Ms(long ticks) => ticks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-        return FormattableString.Invariant(
+        return SharpEmu.Libs.Gpu.Buffers.GuestBufferCache.TakeBigBindingReport() + FormattableString.Invariant(
             $" ib_writers={TakeBehindWriters()} ib_reads=clean:{Interlocked.Exchange(ref _behindClean, 0)}/{Ms(Interlocked.Exchange(ref _behindCleanTicks, 0)):F1}ms,dirty:{Interlocked.Exchange(ref _behindDirty, 0)}/{Ms(Interlocked.Exchange(ref _behindDirtyTicks, 0)):F1}ms,unchanged:{Interlocked.Exchange(ref _behindUnchanged, 0)},changed:{Interlocked.Exchange(ref _behindChanged, 0)}");
     }
 
