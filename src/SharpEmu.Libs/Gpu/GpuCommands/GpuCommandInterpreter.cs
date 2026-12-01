@@ -291,7 +291,7 @@ public sealed partial class GpuCommandInterpreter
         }
 
         var stopDepth = execution.Depth;
-        ReadBehindEarlierWork(address);
+        ReadBehindEarlierWork(address, dwordCount);
         execution.Push(new PacketCursor(address, dwordCount, ringChunkBase: address));
         RunPackets(execution, stopDepth);
     }
@@ -302,7 +302,7 @@ public sealed partial class GpuCommandInterpreter
         var execution = RequireExecution();
         if (!followedChunkAdvance)
         {
-            ReadBehindEarlierWork(address);
+            ReadBehindEarlierWork(address, dwordCount);
         }
 
         execution.Pop();
@@ -313,10 +313,56 @@ public sealed partial class GpuCommandInterpreter
     // Earlier work in the stream can build the buffer a packet calls or chains to (a GPU pass that writes
     // a dispatch list). An operand read completes that work first, so the packets read next hold what it
     // wrote. A ring chunk the guest still appends to is read as it is written.
-    private void ReadBehindEarlierWork(ulong address)
+    private void ReadBehindEarlierWork(ulong address, uint dwordCount)
     {
         Span<byte> first = stackalloc byte[sizeof(uint)];
+        if (!BehindReadDiagnostics)
+        {
+            _ = _host.TryReadGuestOperand(address, first);
+            return;
+        }
+
+        // SHARPEMU_PROFILE_PERFORMANCE=1: whether the buffer a call or chain reads was GPU-written data, what the read
+        // cost, and whether completing the earlier work changed its bytes (a GPU-built command list) or not (a CPU-built
+        // one that only shares its pages with GPU-written data).
+        var bytes = (int)Math.Min((ulong)dwordCount * sizeof(uint), 4096);
+        var dirty = _host.HasGpuWrittenCommandData(address, (ulong)bytes);
+        var before = dirty ? new byte[bytes] : null;
+        if (before is not null && !_host.TryReadRawGuestBytes(address, before))
+        {
+            before = null;
+        }
+
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
         _ = _host.TryReadGuestOperand(address, first);
+        var ticks = System.Diagnostics.Stopwatch.GetTimestamp() - started;
+        if (!dirty)
+        {
+            Interlocked.Increment(ref _behindClean);
+            Interlocked.Add(ref _behindCleanTicks, ticks);
+            return;
+        }
+
+        Interlocked.Increment(ref _behindDirty);
+        Interlocked.Add(ref _behindDirtyTicks, ticks);
+        if (before is not null)
+        {
+            var after = new byte[bytes];
+            if (_host.TryReadRawGuestBytes(address, after))
+            {
+                Interlocked.Increment(ref after.AsSpan().SequenceEqual(before) ? ref _behindUnchanged : ref _behindChanged);
+            }
+        }
+    }
+
+    private static readonly bool BehindReadDiagnostics = Environment.GetEnvironmentVariable("SHARPEMU_PROFILE_PERFORMANCE") == "1";
+    private static long _behindClean, _behindCleanTicks, _behindDirty, _behindDirtyTicks, _behindUnchanged, _behindChanged;
+
+    public static string TakeBehindReadReport()
+    {
+        static double Ms(long ticks) => ticks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        return FormattableString.Invariant(
+            $" ib_reads=clean:{Interlocked.Exchange(ref _behindClean, 0)}/{Ms(Interlocked.Exchange(ref _behindCleanTicks, 0)):F1}ms,dirty:{Interlocked.Exchange(ref _behindDirty, 0)}/{Ms(Interlocked.Exchange(ref _behindDirtyTicks, 0)):F1}ms,unchanged:{Interlocked.Exchange(ref _behindUnchanged, 0)},changed:{Interlocked.Exchange(ref _behindChanged, 0)}");
     }
 
     public void Suspend() => RequireExecution().Suspended = true;

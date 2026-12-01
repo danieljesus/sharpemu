@@ -749,6 +749,8 @@ internal static unsafe partial class VulkanVideoPresenter
             return needsRenderThread && _commandThread!.ReadOverlay(address, destination);
         }
 
+        public bool TryReadRawGuestBytes(ulong address, Span<byte> destination) => _guestMemory.TryRead(address, destination);
+
         public bool TryReadGuestOperand(ulong address, Span<byte> destination)
         {
             if (OnResolveWorker)

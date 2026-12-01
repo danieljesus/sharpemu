@@ -114,6 +114,9 @@ public interface ICommandStreamHost
     // write, unlike the packets themselves. A host that defers work completes it first.
     bool TryReadGuestOperand(ulong address, Span<byte> destination) => TryReadGuest(address, destination);
 
+    // The guest bytes as they are in guest memory, with no synchronization: a diagnostic compares them around a read.
+    bool TryReadRawGuestBytes(ulong address, Span<byte> destination) => false;
+
     // Reads the label a wait polls. A stale value only suspends the wait until a retry, so a host
     // that runs work behind the stream need not complete it first.
     bool TryReadGuestWaitOperand(ulong address, Span<byte> destination) => TryReadGuestOperand(address, destination);
