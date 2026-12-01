@@ -427,6 +427,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                     Interlocked.Increment(ref BigAdds);
                 LastBigBinding = (guestAddress, size, _scheduler.CurrentTick);
                 _completedTickSource ??= () => _scheduler.CompletedTick;
+                _currentTickSource ??= () => _scheduler.CurrentTick;
             }
             if (Diagnostics.DccWriterTrace.Enabled)
             {
@@ -961,7 +962,16 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // bytes can tell which binding marked them.
     private static readonly bool WrittenBindingsEnabled = Environment.GetEnvironmentVariable("SHARPEMU_PROFILE_PERFORMANCE") == "1";
     private const int WrittenBindingRing = 1 << 14;
-    private static readonly (ulong Address, ulong Size, ulong Program, bool Texel)[] WrittenBindings = new (ulong, ulong, ulong, bool)[WrittenBindingRing];
+    private static readonly (ulong Address, ulong Size, ulong Program, bool Texel, string? Path, ulong Tick)[] WrittenBindings =
+        new (ulong, ulong, ulong, bool, string?, ulong)[WrittenBindingRing];
+
+    // The caller of a writable ObtainBuffer, for the diagnostic ring: "storage" (a bound buffer) or "range" (a planned
+    // device-address range).
+    [ThreadStatic] public static string? WrittenBindingPath;
+
+    // The scheduler tick of the last processed fault scan: work recorded before it has its stored pages reported.
+    public static ulong LastScanTick;
+    public static long Scans, CappedScans, DirtyReadsScanned, DirtyReadsUnscanned;
     private static long _writtenBindingCursor;
 
     // A writable binding this large marks its whole range GPU-written; these show whether narrowing it to the pages the
@@ -971,6 +981,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     public static long BigBinds, BigAdds, StoredInBig, StoredTotal, DirtyReadsAfterDone, DirtyReadsInFlight, DirtyReadsOutside;
     public static (ulong Address, ulong Size, ulong Tick) LastBigBinding;
     private static Func<ulong>? _completedTickSource;
+    private static Func<ulong>? _currentTickSource;
 
     // For a read that found GPU-dirty bytes: whether it lies in the last large writable binding and that binding's work
     // had completed by then.
@@ -999,14 +1010,15 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     }
 
     public static string TakeBigBindingReport() => FormattableString.Invariant(
-        $" big=binds:{Interlocked.Exchange(ref BigBinds, 0)},adds:{Interlocked.Exchange(ref BigAdds, 0)} stored=in_big:{Interlocked.Exchange(ref StoredInBig, 0)}/{Interlocked.Exchange(ref StoredTotal, 0)} dirty_ib=after_done:{Interlocked.Exchange(ref DirtyReadsAfterDone, 0)},in_flight:{Interlocked.Exchange(ref DirtyReadsInFlight, 0)},outside:{Interlocked.Exchange(ref DirtyReadsOutside, 0)}");
+        $" scans={Interlocked.Exchange(ref Scans, 0)},capped:{Interlocked.Exchange(ref CappedScans, 0)} dirty_scanned_after_bind={Interlocked.Exchange(ref DirtyReadsScanned, 0)}/{Interlocked.Exchange(ref DirtyReadsUnscanned, 0)} big=binds:{Interlocked.Exchange(ref BigBinds, 0)},adds:{Interlocked.Exchange(ref BigAdds, 0)} stored=in_big:{Interlocked.Exchange(ref StoredInBig, 0)}/{Interlocked.Exchange(ref StoredTotal, 0)} dirty_ib=after_done:{Interlocked.Exchange(ref DirtyReadsAfterDone, 0)},in_flight:{Interlocked.Exchange(ref DirtyReadsInFlight, 0)},outside:{Interlocked.Exchange(ref DirtyReadsOutside, 0)}");
 
     private static void NoteWrittenBinding(ulong address, ulong size, ulong program, bool texel)
     {
         if (!WrittenBindingsEnabled)
             return;
         var slot = (int)((Interlocked.Increment(ref _writtenBindingCursor) - 1) & (WrittenBindingRing - 1));
-        WrittenBindings[slot] = (address, size, program, texel);
+        WrittenBindings[slot] = (address, size, program, texel, WrittenBindingPath, _completedTickSource is null ? 0 : _currentTickSource!());
+        WrittenBindingPath = null;
     }
 
     // The newest writable binding that covers address: "program:size_kib:offset_kib" (offset of address in it), or "none".
@@ -1015,9 +1027,12 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         var cursor = Interlocked.Read(ref _writtenBindingCursor);
         for (var back = 1L; back <= Math.Min(cursor, WrittenBindingRing); back++)
         {
-            var (start, size, program, texel) = WrittenBindings[(int)((cursor - back) & (WrittenBindingRing - 1))];
+            var (start, size, program, texel, path, tick) = WrittenBindings[(int)((cursor - back) & (WrittenBindingRing - 1))];
             if (address >= start && address - start < size)
-                return FormattableString.Invariant($"{program:X16}:{size >> 10}k:{(address - start) >> 10}k{(texel ? ":texel" : string.Empty)}");
+            {
+                Interlocked.Increment(ref tick != 0 && Volatile.Read(ref LastScanTick) > tick ? ref DirtyReadsScanned : ref DirtyReadsUnscanned);
+                return FormattableString.Invariant($"{program:X16}:{size >> 10}k:{path ?? "?"}{(texel ? ":texel" : string.Empty)}");
+            }
         }
 
         return "none";

@@ -4243,6 +4243,8 @@ public static partial class Gen5SpirvTranslator
                     var secondInRange = IsBufferWordInRange(bindingIndex, secondAddress);
                     EmitBufferAtomicInRange(LogicalAnd(firstInRange, secondInRange), control.Glc, control.VectorData, 2, () =>
                     {
+                        MarkBoundStore(bindingIndex, dwordAddress);
+                        MarkBoundStore(bindingIndex, secondAddress);
                         void EmitDwordAtomics()
                         {
                             var first = EmitAtomic(
@@ -4323,6 +4325,7 @@ public static partial class Gen5SpirvTranslator
                         var inRange = IsBufferWordInRange(bindingIndex, dwordAddress);
                         EmitBufferAtomicInRange(inRange, control.Glc, control.VectorData, 1, () =>
                         {
+                            MarkBoundStore(bindingIndex, dwordAddress);
                             var original = EmitBufferFloatAtomic(
                                 BufferWordPointer(bindingIndex, dwordAddress),
                                 LoadV(control.VectorData),
@@ -4350,6 +4353,7 @@ public static partial class Gen5SpirvTranslator
                     var inRange = IsBufferWordInRange(bindingIndex, dwordAddress);
                     EmitBufferAtomicInRange(inRange, control.Glc, control.VectorData, 1, () =>
                     {
+                        MarkBoundStore(bindingIndex, dwordAddress);
                         var original = EmitAtomic(
                             atomicOp,
                             _uintType,
@@ -6647,6 +6651,7 @@ public static partial class Gen5SpirvTranslator
                 IsBufferWordInRange(bindingIndex, dwordAddress));
             EmitConditional(touched, () =>
             {
+                MarkBoundStore(bindingIndex, dwordAddress);
                 var pointer = BufferWordPointer(bindingIndex, dwordAddress);
                 var full = _module.AddInstruction(SpirvOp.IEqual, _boolType, mask, UInt(uint.MaxValue));
                 EmitConditional(
@@ -9910,6 +9915,7 @@ public static partial class Gen5SpirvTranslator
                 IsBufferWordInRange(binding, dwordAddress),
                 () =>
                 {
+                    MarkBoundStore(binding, dwordAddress);
                     Store(BufferWordPointer(binding, dwordAddress), value);
                 });
         }
@@ -9940,6 +9946,7 @@ public static partial class Gen5SpirvTranslator
                 IsBufferPairInRange(binding, dwordAddress, pairIndex),
                 () =>
                 {
+                    MarkBoundStore(binding, dwordAddress);
                     Store(
                         BufferPairPointer(binding, pairIndex),
                         _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec2Type, low, high));

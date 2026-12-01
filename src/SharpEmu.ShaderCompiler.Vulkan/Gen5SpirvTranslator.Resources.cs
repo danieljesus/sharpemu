@@ -1222,6 +1222,38 @@ public static partial class Gen5SpirvTranslator
                 _module.AddInstruction(SpirvOp.AtomicOr, _uintType, BlockWordPointer(_faultBuffer, word), UInt(1), UInt(0), bit));
         }
 
+        // A store to a buffer binding marks its guest page like a store through the page table (BindingLayout.BoundStoreMarks).
+        // The page last marked is kept per invocation, so a run of stores to one page costs one atomic.
+        private uint _boundStoreLastPage;
+
+        private void MarkBoundStore(int binding, uint dwordAddress)
+        {
+            if (_request.Bindings.GuestBufferBaseCount == 0 || _faultBuffer == 0 || _pageTable == 0)
+            {
+                return;
+            }
+
+            if (_boundStoreLastPage == 0)
+            {
+                _boundStoreLastPage = DeclareFunctionUint(UInt(uint.MaxValue));
+                _module.AddName(_boundStoreLastPage, "boundStoreLastPage");
+            }
+
+            var baseDword = _request.Bindings.GuestBufferBasesDword + (uint)binding * 2;
+            var viewBase = Pair64(LoadShaderDataDword(UInt(baseDword)), LoadShaderDataDword(UInt(baseDword + 1)));
+            var address = IAdd64(viewBase, ShiftLeftLogical64(Widen(dwordAddress), ULong(2)));
+            var page = Narrow(_module.AddInstruction(SpirvOp.ShiftRightLogical, _ulongType,
+                And64(address, ULong(DeviceAddressMask)), ULong(DeviceAddressPageBits)));
+            var fresh = LogicalAnd(
+                _module.AddInstruction(SpirvOp.INotEqual, _boolType, viewBase, ULong(0)),
+                _module.AddInstruction(SpirvOp.INotEqual, _boolType, page, Load(_uintType, _boundStoreLastPage)));
+            EmitConditional(fresh, () =>
+            {
+                MarkDeviceStore(address);
+                Store(_boundStoreLastPage, page);
+            });
+        }
+
         private void StoreDeviceDword(uint address64, uint value, uint allowed)
         {
             var (pointer, valid) = ResolveDeviceAddress(address64);

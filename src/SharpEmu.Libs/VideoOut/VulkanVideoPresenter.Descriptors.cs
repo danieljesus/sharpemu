@@ -1785,7 +1785,8 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             var obtained = _worker
                 ? ObtainBufferRangeForSlice(address, size, resource.Written, resource.Formatted, invalidateImages: resource.Formatted && resource.Written)
-                : (_bufferCache.ObtainBuffer(address, size, resource.Written, isTexelBuffer: resource.Formatted, bufferIdentifier, programHash) is var found
+                : ((Gpu.Buffers.GuestBufferCache.WrittenBindingPath = "storage") is not null &&
+                   _bufferCache.ObtainBuffer(address, size, resource.Written, isTexelBuffer: resource.Formatted, bufferIdentifier, programHash) is var found
                     ? (found.Buffer, found.Offset, found.Buffer.Size - found.Offset) : default);
             // The images a raw write covers in part, and all images under a formatted write, were published
             // when the stage was prepared (FindBuffers).
@@ -1864,6 +1865,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 words[record + 1] = (uint)(address >> 32);
                 words[record + 2] = dwords;
                 words[record + 3] = bias;
+                WriteGuestBufferBase(layout, shaderData, index, address == NullBufferAddress ? 0 : descriptor.Address - bias);
             }
 
             flattened.CopyTo(words[(int)layout.TableFlattenedDword..]);
@@ -2002,6 +2004,19 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
+        // The guest address of a buffer binding's view, for the stores that mark their pages (BindingLayout.BoundStoreMarks).
+        private static void WriteGuestBufferBase(BindingLayout layout, uint[] shaderData, int index, ulong address)
+        {
+            if (layout.GuestBufferBaseCount == 0)
+            {
+                return;
+            }
+
+            var dword = layout.GuestBufferBasesDword + (uint)index * 2;
+            shaderData[dword] = (uint)address;
+            shaderData[dword + 1] = (uint)(address >> 32);
+        }
+
         private void BindBufferViews(PreparedStageBindings prepared, uint[] shaderData)
         {
             var program = prepared.Program;
@@ -2023,6 +2038,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 var dword = layout.MemoryOffsetDword + (uint)index / 4;
                 var shift = ((uint)index % 4) * 8;
                 shaderData[dword] |= memoryOffset << (int)shift;
+                WriteGuestBufferBase(layout, shaderData, index, descriptor.Address == 0 ? 0 : descriptor.Address - memoryOffset);
                 if (layout.UsesBufferLengths)
                     shaderData[layout.BufferLengthsDword + (uint)index] =
                         views[index].Buffer.Handle == NullStorageBuffer().Buffer.Handle
@@ -2070,6 +2086,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     }
                     else
                     {
+                        Gpu.Buffers.GuestBufferCache.WrittenBindingPath = "range";
                         _ = _bufferCache.ObtainBuffer(range.Base, size, isWritten: true, traceShaderHash: program.Hash);
                         _imageCache.InvalidateMemoryCopiesFromGpu(range.Base, size);
                     }

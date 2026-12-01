@@ -431,7 +431,16 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
 
     public uint BufferFormatsDword => HeapViewsDword + HeapViewCount * HeapView.DwordCount;
 
-    public uint ShaderDataDwordCount => BufferFormatsDword + BufferFormatCount;
+    // SHARPEMU_BOUND_STORE_MARKS=1: the guest address of each buffer binding's view (V# base less its memory offset), two
+    // dwords each, when the program writes a buffer: its stores mark their guest pages in the fault buffer's store bitmap,
+    // as stores through the page table do, so the host learns which pages a large writable binding really changed.
+    public static readonly bool BoundStoreMarks = Environment.GetEnvironmentVariable("SHARPEMU_BOUND_STORE_MARKS") == "1";
+
+    public uint GuestBufferBaseCount { get; init; }
+
+    public uint GuestBufferBasesDword => BufferFormatsDword + BufferFormatCount;
+
+    public uint ShaderDataDwordCount => GuestBufferBasesDword + GuestBufferBaseCount * 2;
 
     public bool UsesPushData => PushDataStartDword != PushData.NoStart;
 
@@ -701,7 +710,8 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         var storageImageSwizzleCount = info.UsesRuntimeImageSwizzles ? RuntimeImageSwizzle.SlotCount(info.Images) : 0u;
         var bufferFormatCount = info.Buffers.Any(static buffer => buffer.DescriptorFormat == DescriptorConstants.RuntimeBufferFormat)
             ? (uint)info.Buffers.Count : 0u;
-        var shaderDataDwords = memoryOffsetDword + (usesTableBlock ? 2u : (memoryOffsetCount + 3) / 4) + (usesBufferLengths ? memoryOffsetCount : 0) +
+        var guestBufferBaseCount = BoundStoreMarks && info.Buffers.Any(static buffer => buffer.Written) ? (uint)info.Buffers.Count : 0u;
+        var shaderDataDwords = guestBufferBaseCount * 2 + memoryOffsetDword + (usesTableBlock ? 2u : (memoryOffsetCount + 3) / 4) + (usesBufferLengths ? memoryOffsetCount : 0) +
             (usesDispatchThreadLimits ? 3u : 0u) + mipStatisticsCount + (usesMeshDrawParameters ? 6u : 0u) +
             (usesTessellationData ? Gen5TessellationData.DwordCount : 0u) + callArgumentCount * 2 + callTargetCount * 2 +
             (bufferStrideCount + 1) / 2 + (storageImageSwizzleCount + 1) / 2 + info.HeapViewCount * HeapView.DwordCount + bufferFormatCount;
@@ -764,7 +774,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             descriptors.Add(new DescriptorBinding(DescriptorBindingKind.GlobalDataShare, []));
         }
 
-        if (info.UsesDeviceAddresses)
+        if (info.UsesDeviceAddresses || guestBufferBaseCount != 0)
         {
             descriptors.Add(new DescriptorBinding(DescriptorBindingKind.DeviceAddressPageTable, []));
             descriptors.Add(new DescriptorBinding(DescriptorBindingKind.FaultBuffer, []));
@@ -821,6 +831,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             BufferStrideCount = bufferStrideCount,
             StorageImageSwizzleCount = storageImageSwizzleCount,
             BufferFormatCount = bufferFormatCount,
+            GuestBufferBaseCount = guestBufferBaseCount,
             UsesBindlessHeap = info.UsesBindlessHeap,
             HeapViewCount = info.HeapViewCount,
             UserDataRegisters = userDataRegisters,
@@ -849,6 +860,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         BufferStrideCount == other.BufferStrideCount &&
         StorageImageSwizzleCount == other.StorageImageSwizzleCount &&
         BufferFormatCount == other.BufferFormatCount &&
+        GuestBufferBaseCount == other.GuestBufferBaseCount &&
         UsesBindlessHeap == other.UsesBindlessHeap &&
         HeapViewCount == other.HeapViewCount &&
         UserDataRegisters.SequenceEqual(other.UserDataRegisters) &&

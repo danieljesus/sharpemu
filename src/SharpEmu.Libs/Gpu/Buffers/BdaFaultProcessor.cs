@@ -280,6 +280,10 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
             _downloadBuffer.Invalidate(offset, PageFaultAreaSize);
             _faultRanges.Clear();
             _faultWindows.Clear();
+            Interlocked.Increment(ref GuestBufferCache.Scans);
+            if (MemoryMarshal.Cast<byte, ulong>(_downloadBuffer.Mapped.Slice((int)offset, (int)PageFaultAreaSize))[0] >= MaxPageFaults - 1)
+                Interlocked.Increment(ref GuestBufferCache.CappedScans);
+            Volatile.Write(ref GuestBufferCache.LastScanTick, Math.Max(Volatile.Read(ref GuestBufferCache.LastScanTick), (ulong)scanTick));
             var faults = MemoryMarshal.Cast<byte, ulong>(_downloadBuffer.Mapped.Slice((int)offset, (int)PageFaultAreaSize));
             var count = Math.Min((uint)faults[0], MaxPageFaults - 1);
             // Pages past the retained ones are never seen; the count shows whether the scan area is too small.
