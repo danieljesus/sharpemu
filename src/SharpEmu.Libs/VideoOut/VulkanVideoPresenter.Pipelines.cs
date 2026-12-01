@@ -505,6 +505,12 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
+        private static void NoteRefreshRefusal(string reason)
+        {
+            if (SharpEmu.ShaderCompiler.Resources.ResourceMaterializationCache.RefreshReading)
+                SharpEmu.ShaderCompiler.Resources.ResourceMaterializationCache.NoteRefreshUnreadable(reason);
+        }
+
         // Without waiting, a range with pending command-thread work is refused instead.
         private bool ReadResidentBytesOnCommandThread(ulong address, Span<byte> destination, bool clean, bool wait = true)
         {
@@ -528,6 +534,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (!_guestMemory.CanRead(address, size))
             {
+                NoteRefreshRefusal("cmd_cannot_read");
                 return false;
             }
 
@@ -545,11 +552,26 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             else if (thread.HasPendingRange(address, size))
             {
+                NoteRefreshRefusal("cmd_pending_range");
                 return false;
             }
 
-            if (IsPendingOnCommandThread(address, size) || IsGpuOwnedForResidentRead(address, size, clean) || !thread.ReadOverlay(address, destination))
+            if (IsPendingOnCommandThread(address, size))
             {
+                NoteRefreshRefusal("cmd_pending_on_thread");
+                return false;
+            }
+
+            if (IsGpuOwnedForResidentRead(address, size, clean))
+            {
+                NoteRefreshRefusal(_bufferCache.HasGpuDirtyBytes(address, size) ? "cmd_gpu_dirty_bytes" :
+                    _imageCache.HasGpuModifiedImageBytes(address, size) ? "cmd_gpu_image_bytes" : "cmd_gpu_owned_other");
+                return false;
+            }
+
+            if (!thread.ReadOverlay(address, destination))
+            {
+                NoteRefreshRefusal("cmd_overlay");
                 return false;
             }
 
@@ -597,6 +619,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     _bufferCache.HasGpuDirtyBytes(address, size) ||
                     (clean && (_bufferCache.HasGpuDirtyPages(address, size) || _imageCache.HasGpuModifiedImageBytes(address, size))))
                 {
+                    NoteRefreshRefusal("render_refused");
                     return false;
                 }
 

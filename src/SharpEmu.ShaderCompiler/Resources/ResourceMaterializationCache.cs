@@ -1947,6 +1947,27 @@ public sealed partial class ResourceMaterializationCache
         return NotePredictMiss(refresh);
     }
 
+    // SHARPEMU_PROFILE_PERFORMANCE=1: why the reads of a rebased refresh were refused, told by the reader while
+    // RefreshReading is set (a refresh reads on one thread at a time per cache, so a thread-static flag will do).
+    [ThreadStatic] private static bool _refreshReading;
+
+    public static bool RefreshReading => _refreshReading;
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _refreshUnreadable = new();
+
+    public static void NoteRefreshUnreadable(string reason) => _refreshUnreadable.AddOrUpdate(reason, 1, (_, count) => count + 1);
+
+    private static string TakeRefreshUnreadableReport()
+    {
+        if (_refreshUnreadable.IsEmpty)
+            return string.Empty;
+        var parts = new List<string>();
+        foreach (var key in _refreshUnreadable.Keys.Order())
+            if (_refreshUnreadable.TryRemove(key, out var count))
+                parts.Add(FormattableString.Invariant($"{key}:{count}"));
+        return " refresh_unreadable=" + string.Join(",", parts);
+    }
+
     private static string TakePredictMissReport()
     {
         var parts = new List<string>();
@@ -1957,7 +1978,7 @@ public sealed partial class ResourceMaterializationCache
                 parts.Add(FormattableString.Invariant($"{(PredictMiss)index}:{count}"));
         }
 
-        return parts.Count == 0 ? string.Empty : " unpredicted=" + string.Join(",", parts);
+        return (parts.Count == 0 ? string.Empty : " unpredicted=" + string.Join(",", parts)) + TakeRefreshUnreadableReport();
     }
 
     // What a hit on the previous entry would give this draw with the words in probe rebased: its
@@ -2210,8 +2231,15 @@ public sealed partial class ResourceMaterializationCache
                     moved[index] = entry.RangeAddresses[index] - oldBase + newBase;
                 }
 
-                if (!residentReader(moved[index], current.AsSpan(entry.RangeOffsets[index], entry.RangeLengths[index]), entry.RangeClean[index]))
+                _refreshReading = MissDiagnosticsEnabled;
+                var readable = residentReader(moved[index], current.AsSpan(entry.RangeOffsets[index], entry.RangeLengths[index]), entry.RangeClean[index]);
+                _refreshReading = false;
+                if (!readable)
                 {
+                    if (MissDiagnosticsEnabled)
+                        NoteRefreshUnreadable((buffer == NoBase ? "direct" : known[buffer] && level > 1 ? "inner" : "window") +
+                            (entry.RangeClean[index] ? "_clean" : string.Empty) +
+                            (moved[index] == entry.RangeAddresses[index] ? "_unmoved" : string.Empty));
                     _refreshFailure = PredictMiss.RefreshUnreadable;
                     return false;
                 }
