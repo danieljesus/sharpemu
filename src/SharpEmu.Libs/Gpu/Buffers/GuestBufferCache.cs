@@ -419,6 +419,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         if (isWritten)
         {
             buffer.NoteGpuWrite(buffer.Offset(guestAddress), size);
+            NoteNarrowBinding(guestAddress, size);
             NoteWrittenBinding(guestAddress, size, traceShaderHash, isTexelBuffer);
             if (WrittenBindingsEnabled && size >= BigBindingBytes)
             {
@@ -958,6 +959,199 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     public bool HasGpuDirtyPages(ulong guestAddress, ulong size) => _tracker.HasGpuDirtyPages(guestAddress, size);
 
+    // SHARPEMU_BOUND_STORE_NARROW=1 (with SHARPEMU_BOUND_STORE_MARKS=1): a large writable binding marks its whole range
+    // GPU-written, as before, so a read while its work can run waits for it. Once a fault scan recorded after its last
+    // binding is processed, the pages of the range no store marked in the store bitmap since the range was added leave
+    // the GPU-written set: the GPU copy of them still equals guest memory. Kept whole: a range that was partly GPU-written
+    // already when it was added, a range a scan reported with a capped page list, a page run some other GPU write reached
+    // after the last binding. =verify narrows nothing and counts, at call-buffer reads, the reads that would have taken
+    // stale bytes.
+    private static readonly string? BoundStoreNarrow = Environment.GetEnvironmentVariable("SHARPEMU_BOUND_STORE_NARROW");
+    private static readonly bool NarrowEnabled = SharpEmu.ShaderCompiler.Resources.BindingLayout.BoundStoreMarks &&
+        BoundStoreNarrow is "1" or "verify";
+    private static readonly bool NarrowVerify = BoundStoreNarrow == "verify";
+
+    private sealed class PendingNarrow
+    {
+        public ulong Start;
+        public ulong Size;
+        public ulong LastBindTick;
+        // The parts of the range its bindings added to the GPU-written set: the only bytes narrowing may clean.
+        public readonly List<(ulong Start, ulong End)> Added = new();
+        public readonly HashSet<ulong> Stored = new();
+    }
+
+    private readonly List<PendingNarrow> _pendingNarrows = new();
+    public static long NarrowsDone, NarrowedPages, NarrowsDropped, NarrowGapsKept, NarrowCandidates, NarrowVerifyClean, NarrowVerifyMissed;
+
+    // The ranges the last narrowing of each large range would have cleaned (verify), by range start; a later binding of
+    // the range drops them, as it marks the range again.
+    private static readonly Dictionary<ulong, List<(ulong Start, ulong End)>> WouldClean = new();
+
+    private void NoteNarrowBinding(ulong guestAddress, ulong size)
+    {
+        if (!NarrowEnabled)
+            return;
+        var tick = _scheduler.CurrentTick;
+        PendingNarrow? same = null;
+        foreach (var pending in _pendingNarrows)
+        {
+            if (guestAddress < pending.Start + pending.Size && pending.Start < guestAddress + size)
+            {
+                pending.LastBindTick = Math.Max(pending.LastBindTick, tick);
+                if (pending.Start == guestAddress && pending.Size == size)
+                    same = pending;
+            }
+        }
+
+        if (NarrowVerify)
+        {
+            lock (WouldClean)
+            {
+                foreach (var start in WouldClean.Keys.ToArray())
+                    if (WouldClean[start].Count != 0 && WouldClean[start][0].Start < guestAddress + size && guestAddress < WouldClean[start][^1].End)
+                        WouldClean[start].Clear();
+            }
+        }
+
+        if (size < BigBindingBytes || WrittenBindingPath != "storage")
+            return;
+        // What this binding adds: the range less the GPU-written ranges already in it.
+        var cursor = guestAddress;
+        var end = guestAddress + size;
+        var added = new List<(ulong Start, ulong End)>();
+        foreach (var span in _gpuModifiedRanges.GetOverlappingRanges(guestAddress, size).OrderBy(static span => span.Address))
+        {
+            if (span.Address > cursor)
+                added.Add((cursor, span.Address));
+            cursor = Math.Max(cursor, span.Address + span.Size);
+        }
+
+        if (cursor < end)
+            added.Add((cursor, end));
+        if (added.Count == 0)
+            return;
+        if (same is null)
+        {
+            Interlocked.Increment(ref NarrowCandidates);
+            same = new PendingNarrow { Start = guestAddress, Size = size, LastBindTick = tick };
+            _pendingNarrows.Add(same);
+        }
+
+        same.Added.AddRange(added);
+    }
+
+    // On the thread that processes fault scans, after their stored pages were taken.
+    internal void NoteScanForNarrows(List<ulong> storedPages, bool capped, ulong scanTick)
+    {
+        if (_pendingNarrows.Count == 0)
+            return;
+        for (var index = _pendingNarrows.Count - 1; index >= 0; index--)
+        {
+            var pending = _pendingNarrows[index];
+            if (capped)
+            {
+                Interlocked.Increment(ref NarrowsDropped);
+                _pendingNarrows.RemoveAt(index);
+                continue;
+            }
+
+            foreach (var page in storedPages)
+                if (page >= pending.Start && page - pending.Start < pending.Size)
+                    pending.Stored.Add(page & ~(SharpEmu.ShaderCompiler.Resources.DeviceAddressPaging.PageSize - 1));
+            if (pending.LastBindTick >= scanTick)
+                continue;
+            _pendingNarrows.RemoveAt(index);
+            Narrow(pending);
+        }
+    }
+
+    private void Narrow(PendingNarrow pending)
+    {
+        Interlocked.Increment(ref NarrowsDone);
+        var pageSize = SharpEmu.ShaderCompiler.Resources.DeviceAddressPaging.PageSize;
+        var cleaned = NarrowVerify ? new List<(ulong Start, ulong End)>() : null;
+        foreach (var (addedStart, addedEnd) in pending.Added)
+        {
+            // Whole pages only: a partial page at either end stays GPU-written.
+            var first = (addedStart + pageSize - 1) & ~(pageSize - 1);
+            var end = addedEnd & ~(pageSize - 1);
+            var gapStart = 0UL;
+            for (var page = first; page <= end; page += pageSize)
+            {
+                var stored = page == end || pending.Stored.Contains(page);
+                if (!stored)
+                {
+                    if (gapStart == 0)
+                        gapStart = page;
+                    continue;
+                }
+
+                if (gapStart != 0)
+                {
+                    CleanGap(gapStart, page, pending.LastBindTick, cleaned);
+                    gapStart = 0;
+                }
+            }
+        }
+
+        if (cleaned is not null)
+        {
+            lock (WouldClean)
+                WouldClean[pending.Start] = cleaned;
+        }
+    }
+
+    private void CleanGap(ulong start, ulong end, ulong lastBindTick, List<(ulong Start, ulong End)>? cleaned)
+    {
+        var size = end - start;
+        var owner = FindOwner(start, size);
+        if (owner is null || owner.LastGpuWriteTickIn(owner.Offset(start), size) > lastBindTick || !_gpuModifiedRanges.Overlaps(start, size))
+        {
+            Interlocked.Increment(ref NarrowGapsKept);
+            return;
+        }
+
+        Interlocked.Add(ref NarrowedPages, (long)(size / SharpEmu.ShaderCompiler.Resources.DeviceAddressPaging.PageSize));
+        if (cleaned is not null)
+        {
+            cleaned.Add((start, end));
+            return;
+        }
+
+        using (WriteGpuModified())
+        {
+            _gpuModifiedRanges.Remove(start, size);
+        }
+
+        BumpGpuModifiedVersion();
+        ClearGpuDirtyPagesOfRemovedRange(start, size);
+    }
+
+    // Verify: a call-buffer read over dirty bytes; changed says whether completing the earlier work changed them.
+    public static void NoteNarrowVerifyRead(ulong address, bool changed)
+    {
+        if (!NarrowVerify)
+            return;
+        lock (WouldClean)
+        {
+            foreach (var gaps in WouldClean.Values)
+            {
+                foreach (var (start, end) in gaps)
+                {
+                    if (address >= start && address < end)
+                    {
+                        Interlocked.Increment(ref changed ? ref NarrowVerifyMissed : ref NarrowVerifyClean);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    public static string TakeNarrowReport() => !NarrowEnabled ? string.Empty : FormattableString.Invariant(
+        $" narrow=candidates:{Interlocked.Exchange(ref NarrowCandidates, 0)},done:{Interlocked.Exchange(ref NarrowsDone, 0)},pages:{Interlocked.Exchange(ref NarrowedPages, 0)},dropped:{Interlocked.Exchange(ref NarrowsDropped, 0)},gaps_kept:{Interlocked.Exchange(ref NarrowGapsKept, 0)} narrow_verify=clean:{Interlocked.Exchange(ref NarrowVerifyClean, 0)},missed:{Interlocked.Exchange(ref NarrowVerifyMissed, 0)}");
+
     // SHARPEMU_PROFILE_PERFORMANCE=1: the latest writable bindings (range, program, texel), so a read that finds GPU-dirty
     // bytes can tell which binding marked them.
     private static readonly bool WrittenBindingsEnabled = Environment.GetEnvironmentVariable("SHARPEMU_PROFILE_PERFORMANCE") == "1";
@@ -1009,7 +1203,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         Interlocked.Add(ref StoredInBig, inside);
     }
 
-    public static string TakeBigBindingReport() => FormattableString.Invariant(
+    public static string TakeBigBindingReport() => TakeNarrowReport() + FormattableString.Invariant(
         $" scans={Interlocked.Exchange(ref Scans, 0)},capped:{Interlocked.Exchange(ref CappedScans, 0)} dirty_scanned_after_bind={Interlocked.Exchange(ref DirtyReadsScanned, 0)}/{Interlocked.Exchange(ref DirtyReadsUnscanned, 0)} big=binds:{Interlocked.Exchange(ref BigBinds, 0)},adds:{Interlocked.Exchange(ref BigAdds, 0)} stored=in_big:{Interlocked.Exchange(ref StoredInBig, 0)}/{Interlocked.Exchange(ref StoredTotal, 0)} dirty_ib=after_done:{Interlocked.Exchange(ref DirtyReadsAfterDone, 0)},in_flight:{Interlocked.Exchange(ref DirtyReadsInFlight, 0)},outside:{Interlocked.Exchange(ref DirtyReadsOutside, 0)}");
 
     private static void NoteWrittenBinding(ulong address, ulong size, ulong program, bool texel)

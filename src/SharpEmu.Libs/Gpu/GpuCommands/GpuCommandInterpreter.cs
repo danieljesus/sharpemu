@@ -356,7 +356,9 @@ public sealed partial class GpuCommandInterpreter
             var after = new byte[bytes];
             if (_host.TryReadRawGuestBytes(address, after))
             {
-                Interlocked.Increment(ref after.AsSpan().SequenceEqual(before) ? ref _behindUnchanged : ref _behindChanged);
+                var same = after.AsSpan().SequenceEqual(before);
+                Interlocked.Increment(ref same ? ref _behindUnchanged : ref _behindChanged);
+                SharpEmu.Libs.Gpu.Buffers.GuestBufferCache.NoteNarrowVerifyRead(address, !same);
             }
         }
     }

@@ -425,7 +425,7 @@ public static class SpirvFixedShaders
     public static byte[] CreateFaultBufferProcess()
     {
         const uint cachingPageBits = 14;
-        const uint maxPageFaults = 1024;
+        const uint maxPageFaults = 16384;
 
         var module = new SpirvModuleBuilder();
         module.AddCapability(SpirvCapability.Shader);
