@@ -1865,7 +1865,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 words[record + 1] = (uint)(address >> 32);
                 words[record + 2] = dwords;
                 words[record + 3] = bias;
-                WriteGuestBufferBase(layout, shaderData, index, address == NullBufferAddress ? 0 : descriptor.Address - bias);
+                WriteGuestBufferBase(layout, shaderData, index, address == NullBufferAddress || size < Gpu.Buffers.GuestBufferCache.BigBindingBytes
+                    ? 0 : descriptor.Address - bias);
             }
 
             flattened.CopyTo(words[(int)layout.TableFlattenedDword..]);
@@ -2004,7 +2005,8 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        // The guest address of a buffer binding's view, for the stores that mark their pages (BindingLayout.BoundStoreMarks).
+        // The guest address of a buffer binding's view, for the stores that mark their pages (BindingLayout.BoundStoreMarks);
+        // zero, which marks nothing, below GuestBufferCache.BigBindingBytes: only a binding that large is narrowed.
         private static void WriteGuestBufferBase(BindingLayout layout, uint[] shaderData, int index, ulong address)
         {
             if (layout.GuestBufferBaseCount == 0)
@@ -2038,7 +2040,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 var dword = layout.MemoryOffsetDword + (uint)index / 4;
                 var shift = ((uint)index % 4) * 8;
                 shaderData[dword] |= memoryOffset << (int)shift;
-                WriteGuestBufferBase(layout, shaderData, index, descriptor.Address == 0 ? 0 : descriptor.Address - memoryOffset);
+                WriteGuestBufferBase(layout, shaderData, index, descriptor.Address == 0 || mappedSize < Gpu.Buffers.GuestBufferCache.BigBindingBytes
+                    ? 0 : descriptor.Address - memoryOffset);
                 if (layout.UsesBufferLengths)
                     shaderData[layout.BufferLengthsDword + (uint)index] =
                         views[index].Buffer.Handle == NullStorageBuffer().Buffer.Handle

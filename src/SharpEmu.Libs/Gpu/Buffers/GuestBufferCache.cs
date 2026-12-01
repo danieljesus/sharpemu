@@ -982,6 +982,29 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     }
 
     private readonly List<PendingNarrow> _pendingNarrows = new();
+
+    // Every large writable range seen bound with marks on. Their stores are planned: the binding marked the range before
+    // the work, and a download waits for the writer, so the pages need no unplanned-store handling (NoteBufferStores).
+    private readonly List<(ulong Start, ulong Size)> _markedBindings = new();
+    private readonly List<ulong> _unplannedStores = new();
+
+    // The stored pages that are not inside a marked large binding, for NoteBufferStores.
+    internal List<ulong> UnplannedStores(List<ulong> pages)
+    {
+        if (_markedBindings.Count == 0)
+            return pages;
+        _unplannedStores.Clear();
+        foreach (var page in pages)
+        {
+            var planned = false;
+            foreach (var (start, size) in _markedBindings)
+                planned |= page >= start && page - start < size;
+            if (!planned)
+                _unplannedStores.Add(page);
+        }
+
+        return _unplannedStores;
+    }
     public static long NarrowsDone, NarrowedPages, NarrowsDropped, NarrowGapsKept, NarrowCandidates, NarrowVerifyClean, NarrowVerifyMissed;
 
     // The ranges the last narrowing of each large range would have cleaned (verify), by range start; a later binding of
@@ -1016,6 +1039,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         if (size < BigBindingBytes || WrittenBindingPath != "storage")
             return;
+        if (!_markedBindings.Contains((guestAddress, size)))
+            _markedBindings.Add((guestAddress, size));
         // What this binding adds: the range less the GPU-written ranges already in it.
         var cursor = guestAddress;
         var end = guestAddress + size;

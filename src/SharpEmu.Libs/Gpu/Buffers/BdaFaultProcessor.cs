@@ -349,7 +349,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
             });
             // After the fault pages: their buffers exist by now, so a stored page of one is not counted lost.
             GuestBufferCache.NoteStoredPages(_storedPages);
-            _cache.NoteBufferStores(_storedPages, _pageSize);
+            _cache.NoteBufferStores(_cache.UnplannedStores(_storedPages), _pageSize);
             _cache.NoteScanForNarrows(_storedPages, faults[0] >= MaxPageFaults - 1, scanTick);
             _faultAreas[area] = 0;
         });
