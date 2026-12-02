@@ -164,6 +164,19 @@ public sealed partial class GpuCommandInterpreter
                     { tickets.NoteScanStop("nop_custom_" + custom); return true; }
                 }
             }
+            else if (opcode == PacketOpcode.DispatchIndirect && length == 4 && TicketsIndirect(payload[2]))
+            {
+                // Its counts are the GPU's: the ticket rebinds with zero counts, as the dispatch will.
+                if (address > requestedThrough)
+                {
+                    tickets.Request(this, address, shadow.Shader.Compute, 0, 0, 0, payload[2]);
+                    found[count++] = address;
+                    if (count == found.Length || tickets.LeadCount >= ComputeTickets.MaxLead)
+                    {
+                        return false;
+                    }
+                }
+            }
             else if (opcode is PacketOpcode.EventWrite or PacketOpcode.WriteData ||
                 (TicketScanPassesFences && opcode == PacketOpcode.DispatchIndirect && length is 3 or 4))
             {

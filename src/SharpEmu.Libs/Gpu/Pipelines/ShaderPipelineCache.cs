@@ -1142,7 +1142,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             {
                 _computeRebound.Increment();
                 // A direct dispatch takes the rebind a compute ticket worker made ahead of it, while the ticket still holds.
-                var rebound = !indirect && Tickets is { } tickets &&
+                var rebound = (!indirect || ComputeTickets.IndirectTickets) && Tickets is { } tickets &&
                     tickets.TryTake(kept, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ) is { } ticket
                     ? TakeComputeTicket(tickets, ticket, kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ)
                     : RebindComputeProgram(kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ);

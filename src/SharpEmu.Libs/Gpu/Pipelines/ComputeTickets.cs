@@ -36,6 +36,11 @@ public sealed class ComputeTickets : IDisposable
 
     public const int WorkerCount = 3;
 
+    // SHARPEMU_INDIRECT_TICKETS=1: an indirect dispatch whose group counts the GPU reads (ResolvesIndirectDispatchOnGpu) rebinds
+    // like a direct one with zero counts, so it takes tickets too: the scan requests one at the indirect packet and the dispatch
+    // takes it where it would rebind, under the same checks (verify included).
+    public static readonly bool IndirectTickets = Environment.GetEnvironmentVariable("SHARPEMU_INDIRECT_TICKETS") == "1";
+
     // Dispatches requested ahead of the command thread, and the lead below which a dispatch scans again.
     public const int MaxLead = 48;
     public const int LowWater = 8;
@@ -396,7 +401,7 @@ public sealed class ComputeTickets : IDisposable
         }
 
         return FormattableString.Invariant(
-            $"[PERF][TICKETS] requested={Interlocked.Exchange(ref tickets.Requested, 0)} served={Interlocked.Exchange(ref tickets.Served, 0)} not_ready={Interlocked.Exchange(ref tickets.NotReady, 0)} no_ticket={Interlocked.Exchange(ref tickets.NoTicket, 0)} unused={Interlocked.Exchange(ref tickets.Unused, 0)} refused={Interlocked.Exchange(ref tickets.Refused, 0)} verified={Interlocked.Exchange(ref tickets.Verified, 0)} mismatches={Interlocked.Exchange(ref tickets.Mismatches, 0)}{tickets.TakeScanStops()}");
+            $"[PERF][TICKETS] requested={Interlocked.Exchange(ref tickets.Requested, 0)} served={Interlocked.Exchange(ref tickets.Served, 0)} not_ready={Interlocked.Exchange(ref tickets.NotReady, 0)} no_ticket={Interlocked.Exchange(ref tickets.NoTicket, 0)} unused={Interlocked.Exchange(ref tickets.Unused, 0)} refused={Interlocked.Exchange(ref tickets.Refused, 0)} verified={Interlocked.Exchange(ref tickets.Verified, 0)} mismatches={Interlocked.Exchange(ref tickets.Mismatches, 0)}{tickets.TakeScanStops()}{SharpEmu.Libs.Gpu.GpuCommands.GpuCommandInterpreter.TakeIndirectPathReport()}");
     }
 
     public void Dispose()

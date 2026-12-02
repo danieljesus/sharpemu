@@ -396,14 +396,28 @@ public sealed partial class GpuCommandInterpreter
     // Group counts written by an earlier shader are only in GPU memory; reading them
     // here waits for the GPU. When the host dispatches indirectly they stay there, and
     // thread counts too when the host converts them to groups on the GPU.
+    // Indirect dispatches by path: GPU groups, GPU threads, CPU groups, CPU threads (the CPU paths read the counts, waiting).
+    internal static readonly long[] IndirectDispatchPaths = new long[4];
+
+    internal static string TakeIndirectPathReport() => FormattableString.Invariant(
+        $" indirect_paths=gpu_groups:{Interlocked.Exchange(ref IndirectDispatchPaths[0], 0)},gpu_threads:{Interlocked.Exchange(ref IndirectDispatchPaths[1], 0)},cpu_groups:{Interlocked.Exchange(ref IndirectDispatchPaths[2], 0)},cpu_threads:{Interlocked.Exchange(ref IndirectDispatchPaths[3], 0)}");
+
+    // An indirect dispatch the GPU counts rebinds with zero counts (DispatchIndirectAt): it can take a compute ticket.
+    internal bool TicketsIndirect(uint dispatchInitiator) =>
+        Gpu.Pipelines.ComputeTickets.IndirectTickets && _host.ResolvesIndirectDispatchOnGpu &&
+        ((dispatchInitiator & DispatchInitiatorUseThreadDimensions) == 0 || _host.ResolvesIndirectThreadDispatchOnGpu);
+
     private void DispatchIndirectAt(ulong argumentsAddress, uint dispatchInitiator)
     {
         if (_host.ResolvesIndirectDispatchOnGpu &&
             ((dispatchInitiator & DispatchInitiatorUseThreadDimensions) == 0 || _host.ResolvesIndirectThreadDispatchOnGpu))
         {
+            Interlocked.Increment(ref IndirectDispatchPaths[(dispatchInitiator & DispatchInitiatorUseThreadDimensions) == 0 ? 0 : 1]);
             DispatchDirect(0, 0, 0, dispatchInitiator, argumentsAddress);
             return;
         }
+
+        Interlocked.Increment(ref IndirectDispatchPaths[(dispatchInitiator & DispatchInitiatorUseThreadDimensions) == 0 ? 2 : 3]);
 
         DispatchDirect(ReadDword(argumentsAddress), ReadDword(argumentsAddress + 4), ReadDword(argumentsAddress + 8), dispatchInitiator, argumentsAddress);
     }
@@ -579,6 +593,26 @@ public sealed partial class GpuCommandInterpreter
             if (argumentsAddress == 0)
             {
                 throw _host.Fatal($"The indirect dispatch arguments address is zero: address=0x{packet.PacketAddress:X16}.");
+            }
+
+            if (TicketsIndirect(payload[2]) && _host.ComputeTickets is { } tickets)
+            {
+                if (tickets.NeedsScan(this, packet.PacketAddress, out var requestedThrough))
+                {
+                    ScanComputeTickets(tickets, in packet, requestedThrough);
+                }
+
+                tickets.BeginDispatch(this, packet.PacketAddress);
+                try
+                {
+                    DispatchIndirectAt(argumentsAddress, payload[2]);
+                }
+                finally
+                {
+                    tickets.EndDispatch();
+                }
+
+                return 3;
             }
 
             DispatchIndirectAt(argumentsAddress, payload[2]);
