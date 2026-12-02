@@ -1386,8 +1386,44 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         }
 
         var serial = RebindComputeProgram(kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ);
-        tickets.NoteVerify(SameRebind(program, source, serial, kept.Source!));
+        var same = SameRebind(program, source, serial, kept.Source!);
+        tickets.NoteVerify(same);
+        if (!same && Interlocked.Increment(ref _ticketMismatchLogs) <= 16)
+        {
+            Console.Error.WriteLine($"[GPU][WARN][TICKET_MISMATCH] hash=0x{serial.Input.Stage.Program?.Hash:X16} initiator=0x{dispatchInitiator:X} groups={dimensionX}x{dimensionY}x{dimensionZ} " +
+                $"differs={DescribeRebindDifference(program, source, serial, kept.Source!)}");
+        }
         return serial;
+    }
+
+    private static long _ticketMismatchLogs;
+
+    // Which part of a verified ticket differs from the serial rebind, for the mismatch log.
+    private static string DescribeRebindDifference(ComputeProgram ticket, ShaderSource ticketSource, ComputeProgram serial, ShaderSource serialSource)
+    {
+        if (ticket.Available != serial.Available) return $"available:{ticket.Available}/{serial.Available}";
+        if (ticket.Program != serial.Program) return "program";
+        if (!ticketSource.UserData.AsSpan().SequenceEqual(serialSource.UserData)) return "source_user_data";
+        var a = ticket.Input.Stage.Resources;
+        var b = serial.Input.Stage.Resources;
+        if (a is null || b is null) return "resources_null";
+        for (var index = 0; index < Math.Min(a.Buffers.Length, b.Buffers.Length); index++)
+            if (!a.Buffers[index].AsSpan().SequenceEqual(b.Buffers[index]))
+                return $"buffer[{index}]:{string.Join(",", a.Buffers[index].Select(static w => w.ToString("X8")))}/{string.Join(",", b.Buffers[index].Select(static w => w.ToString("X8")))}";
+        if (a.Buffers.Length != b.Buffers.Length) return "buffer_count";
+        if (!SameWords(a.Images, b.Images)) return "images";
+        if (!SameWords(a.Samplers, b.Samplers)) return "samplers";
+        if (!a.FlattenedResourceTable.AsSpan().SequenceEqual(b.FlattenedResourceTable))
+        {
+            var length = Math.Min(a.FlattenedResourceTable.Length, b.FlattenedResourceTable.Length);
+            for (var index = 0; index < length; index++)
+                if (a.FlattenedResourceTable[index] != b.FlattenedResourceTable[index])
+                    return $"table[{index}]:{a.FlattenedResourceTable[index]:X8}/{b.FlattenedResourceTable[index]:X8} len={a.FlattenedResourceTable.Length}/{b.FlattenedResourceTable.Length}";
+            return $"table_length:{a.FlattenedResourceTable.Length}/{b.FlattenedResourceTable.Length}";
+        }
+
+        if (!a.UserData.AsSpan().SequenceEqual(b.UserData)) return "user_data";
+        return "device_address_ranges";
     }
 
     internal static bool SameRebind(ComputeProgram ticket, ShaderSource ticketSource, ComputeProgram serial, ShaderSource serialSource)
