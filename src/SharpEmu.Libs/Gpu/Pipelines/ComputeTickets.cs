@@ -36,6 +36,12 @@ public sealed class ComputeTickets : IDisposable
 
     public const int WorkerCount = 3;
 
+    // SHARPEMU_TICKET_SCAN_RANGE=1: a dispatch is inside the last scan only between the dispatch the scan started from and its
+    // frontier. Command buffers sit at any address, so a dispatch of a later buffer below the frontier was never scanned; the
+    // address alone took it for covered, and it neither scanned nor found a ticket.
+    public static readonly bool ScanRange = Environment.GetEnvironmentVariable("SHARPEMU_TICKET_SCAN_RANGE") == "1";
+    private ulong _scanStart;
+
     // SHARPEMU_INDIRECT_TICKETS=1: an indirect dispatch whose group counts the GPU reads (ResolvesIndirectDispatchOnGpu) rebinds
     // like a direct one with zero counts, so it takes tickets too: the scan requests one at the indirect packet and the dispatch
     // takes it where it would rebind, under the same checks (verify included).
@@ -165,7 +171,7 @@ public sealed class ComputeTickets : IDisposable
         }
 
         DropBefore(owner, address);
-        var inside = ReferenceEquals(_scanOwner, owner) && address <= _scanFrontier;
+        var inside = ReferenceEquals(_scanOwner, owner) && address <= _scanFrontier && (!ScanRange || address >= _scanStart);
         if (inside && address < _rescanAt)
         {
             return false;
@@ -179,7 +185,9 @@ public sealed class ComputeTickets : IDisposable
     // dispatches before its end, never inside its range when it ended at a packet it cannot pass.
     public void EndScan(object owner, ulong address, ReadOnlySpan<ulong> found, bool stopped)
     {
-        var continued = ReferenceEquals(_scanOwner, owner) && address <= _scanFrontier;
+        var continued = ReferenceEquals(_scanOwner, owner) && address <= _scanFrontier && (!ScanRange || address >= _scanStart);
+        if (!continued)
+            _scanStart = address;
         _scanOwner = owner;
         if (found.IsEmpty)
         {
@@ -258,6 +266,8 @@ public sealed class ComputeTickets : IDisposable
         if (!_lead.TryPeek(out var ticket) || !ReferenceEquals(ticket.Owner, _currentOwner) || ticket.Address != _currentAddress)
         {
             Interlocked.Increment(ref NoTicket);
+            if (ScanStopsEnabled)
+                NoteScanStop(ticket is null ? "noticket_empty" : !ReferenceEquals(ticket.Owner, _currentOwner) ? "noticket_other_owner" : "noticket_later", 0);
             return null;
         }
 
