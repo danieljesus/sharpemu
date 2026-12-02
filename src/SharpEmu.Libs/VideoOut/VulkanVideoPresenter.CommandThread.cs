@@ -936,7 +936,23 @@ internal static partial class VulkanVideoPresenter
                     continue;
                 }
 
+                // SHARPEMU_CARRY_WRITES=1: a plain command-processor store (a label, a constant) does not end the slice. It
+                // stays in it as a resumable serial item: the worker records past it, and the render thread applies it at
+                // its place when it joins the slice, after the segments before it and before those after it; a later
+                // segment whose reads it changed fails validation and runs inline, as after any resumable serial item.
+                if (CarryWrites && slicing && _cutting is not null && item.Kind == Kind.Write && item.Range == RangeKind.None &&
+                    !item.Sync && !item.Kernel)
+                {
+                    _cutting.Items.Add(item);
+                    NoteInlineCause("carried_write", 1);
+                    continue;
+                }
+
                 _partnerSize = 0;
+                if (_cutting is not null && InlineCausesEnabled)
+                    NoteInlineCause((_cutting.Items.Count < MinimumSliceItems ? "short_cut:" : "cut:") + item.Kind +
+                        (item.Kind == Kind.Call ? ":" + (item.Action?.Method.Name ?? "none") : item.Kind == Kind.Write ? ":" + item.Range + (item.Sync ? "+sync" : string.Empty) + (item.Kernel ? "+kernel" : string.Empty) : string.Empty) +
+                        (item.CarryableCall ? "+carry" : string.Empty), 1);
                 if (_cutting is not null && FlushCutting(slicesAhead, workers))
                 {
                     slicesAhead++;
@@ -1003,6 +1019,7 @@ internal static partial class VulkanVideoPresenter
             }
 
             _serialItems.Add(slice.Items.Count);
+            NoteInlineCause("short_slice", slice.Items.Count);
             return false;
         }
 
@@ -1013,7 +1030,7 @@ internal static partial class VulkanVideoPresenter
             var weight = 0;
             foreach (var item in slice.Items)
             {
-                if (item.Work is AgcExports.GlobalBarrierWork) continue;
+                if (item.Work is null or AgcExports.GlobalBarrierWork) continue;
                 weight += item.Work!.IsDispatch ? 1 : 2;
                 if (weight >= 4) return true;
             }
@@ -1053,6 +1070,7 @@ internal static partial class VulkanVideoPresenter
         {
             var ran = 0;
             var suffixQueued = false;
+            string? stopReason = null;
             if (!slice.Dispatched)
             {
                 _presenter.DispatchSlice(slice);
@@ -1069,6 +1087,7 @@ internal static partial class VulkanVideoPresenter
                 }
 
                 Presenter.NoteStolen(slice, stolenInline);
+                NoteInlineCause("stolen", stolenInline);
                 slice.Done.Set();
                 try
                 {
@@ -1139,6 +1158,9 @@ internal static partial class VulkanVideoPresenter
                             QueueRestChunks(slice, suffix);
                             suffixQueued = true;
                         }
+                        NoteInlineCause("serial:" + segment.SerialReason, 1);
+                        if (segment.StopsRecording)
+                            stopReason = segment.SerialReason;
                         RunInline(slice.Items[end], betweenItems);
                         ran++;
                     }
@@ -1162,6 +1184,7 @@ internal static partial class VulkanVideoPresenter
                 QueueRestChunks(slice, inline);
             }
 
+            NoteInlineCause("after:" + (stopReason ?? "unjoined"), inline - slice.Resume);
             for (var position = slice.Resume; position < inline; position++)
             {
                 RunInline(slice.Items[position], betweenItems);
@@ -1170,6 +1193,29 @@ internal static partial class VulkanVideoPresenter
 
             return ran;
         }
+
+        // SHARPEMU_PROFILE_PERFORMANCE=1: why items ran inline on the render thread: a stolen slice's head, the serial item
+        // itself (by reason), or the tail left after a worker stopped at a serial item (by that reason).
+        private static readonly bool InlineCausesEnabled = Environment.GetEnvironmentVariable("SHARPEMU_PROFILE_PERFORMANCE") == "1";
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> InlineCauses = new();
+
+        private static void NoteInlineCause(string cause, int items)
+        {
+            if (InlineCausesEnabled && items > 0)
+                InlineCauses.AddOrUpdate(cause, items, (_, count) => count + items);
+        }
+
+        internal static string TakeInlineCauses()
+        {
+            var parts = new List<string>();
+            foreach (var key in InlineCauses.Keys)
+                if (InlineCauses.TryRemove(key, out var count))
+                    parts.Add($"{key.Replace(' ', '_')}={count}");
+            parts.Sort(static (a, b) => string.CompareOrdinal(a, b));
+            return " inline_causes=" + string.Join(",", parts);
+        }
+
+        internal static readonly bool CarryWrites = Environment.GetEnvironmentVariable("SHARPEMU_CARRY_WRITES") == "1";
 
         private static readonly bool SplitStolenSlices = Environment.GetEnvironmentVariable("SHARPEMU_SPLIT_STOLEN_SLICES") != "0";
 

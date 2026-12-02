@@ -145,7 +145,7 @@ internal static unsafe partial class VulkanVideoPresenter
         "round_trips=" + TakeRoundTrips() + " " + Presenter.TakeCommandReadReport() + " " + SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.TakeProgramReport() + " " +
         SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.TakeFastReport() + " " + SharpEmu.Libs.Gpu.Pipelines.ShaderPipelineCache.TakePairReport() + " " + SubmissionScheduler.TakeDeferredReport() + " " +
         "worker_task_mesh=" + Interlocked.Exchange(ref RecordingHost.WorkerTaskMeshDraws, 0) + " " +
-        "serial_reasons=" + TakeSerialReasons() + " " + GuestImageCache.TakeSliceLookupReport() + " " + TakeGcReport() + " " + Diagnostics.ItemCostTally.TakeReport() + " posts=" + TakePosts();
+        "serial_reasons=" + TakeSerialReasons() + " " + GuestImageCache.TakeSliceLookupReport() + " " + TakeGcReport() + " " + Diagnostics.ItemCostTally.TakeReport() + " posts=" + TakePosts() + CommandThread.TakeInlineCauses();
 
     private static double Ticks(ThreadCounter ticks) => ticks.Take() * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
 
@@ -1051,9 +1051,11 @@ internal static unsafe partial class VulkanVideoPresenter
                     var depthClearMark = -1;
                     try
                     {
-                        if (!_presenter._translation.CanRecordDeferred(slice.Items[index].Work!))
+                        var carried = slice.Items[index].Kind != CommandThread.Kind.Deferred;
+                        if (carried || !_presenter._translation.CanRecordDeferred(slice.Items[index].Work!))
                         {
-                            const string reason = "unresolved draw";
+                            // A carried store (CommandThread.CarryWrites) is the render thread's: the worker records past it.
+                            var reason = carried ? "carried write" : "unresolved draw";
                             Interlocked.Increment(ref _serialReasons.GetOrAdd(reason, static _ => new StrongBox<long>()).Value);
                             if (segment is null)
                             {
@@ -1108,7 +1110,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     }
                     finally
                     {
-                        Diagnostics.ItemCostTally.Note(slice.Items[index].Work!.CostKind, Diagnostics.ItemCostTally.Record,
+                        Diagnostics.ItemCostTally.Note(slice.Items[index].Work?.CostKind ?? Diagnostics.ItemCostTally.Other, Diagnostics.ItemCostTally.Record,
                             System.Diagnostics.Stopwatch.GetTimestamp() - started);
                     }
                 }
