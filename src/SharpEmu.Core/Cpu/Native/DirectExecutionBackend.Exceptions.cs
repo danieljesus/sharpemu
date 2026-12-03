@@ -153,25 +153,19 @@ public sealed partial class DirectExecutionBackend
 			}
 			// CLZERO runs fault once per run of cache lines; try it first so a hot clearing loop
 			// does not pay for the other decoders.
-			if (exceptionCode == StatusIllegalInstruction &&
-				TryRecoverClzero(contextRecord, rip))
+			if (exceptionCode == StatusIllegalInstruction)
 			{
-				return -1;
-			}
-			if (exceptionCode == StatusIllegalInstruction &&
-				TryRecoverIllegalInstruction(contextRecord, rip))
-			{
-				return -1;
-			}
-			if (exceptionCode == StatusIllegalInstruction &&
-				TryRecoverAmdCompatInstruction(contextRecord, rip))
-			{
-				return -1;
-			}
-			if (exceptionCode == StatusIllegalInstruction &&
-				TryRecoverShaInstruction(contextRecord, rip))
-			{
-				return -1;
+				var udStart = System.Diagnostics.Stopwatch.GetTimestamp();
+				var recovered = TryRecoverClzero(contextRecord, rip) ? IllegalInstructionTally.Kind.Clzero
+					: TryRecoverIllegalInstruction(contextRecord, rip) ? IllegalInstructionTally.Kind.Bmi
+					: TryRecoverAmdCompatInstruction(contextRecord, rip) ? IllegalInstructionTally.Kind.AmdCompat
+					: TryRecoverShaInstruction(contextRecord, rip) ? IllegalInstructionTally.Kind.Sha
+					: IllegalInstructionTally.Kind.Unhandled;
+				IllegalInstructionTally.Note(recovered, udStart);
+				if (recovered != IllegalInstructionTally.Kind.Unhandled)
+				{
+					return -1;
+				}
 			}
 			if (IsBenignHostDebugException(exceptionCode))
 			{
