@@ -389,14 +389,21 @@ internal static unsafe partial class VulkanVideoPresenter
              (_bufferCache.MayHaveGpuDirtyPages(address, size) && _bufferCache.HasGpuDirtyPages(address, size)) ||
              _imageCache.HasGpuModifiedImageBytes(address, size));
 
+        // SHARPEMU_CLEAN_READ_BYTES=1: a clean read is refused by the GPU-modified bytes, not their pages. A writable binding
+        // adds its bytes in the same ObtainBuffer call that marks its pages, before its work is recorded, and they leave only
+        // once the CPU copy holds them, so the bytes are exact. The pages are marked on the GPU queue thread, so from the command
+        // thread and the resolve workers a page another binding shares could turn GPU-dirty between a ticket's validation and
+        // the serial rebind, and the two branch selections' write guards decide differently.
+        internal static readonly bool CleanReadBytes = Environment.GetEnvironmentVariable("SHARPEMU_CLEAN_READ_BYTES") == "1";
+
         private bool IsGpuOwnedForCleanRead(ulong address, ulong size) =>
-            (_bufferCache.MayHaveGpuDirtyPages(address, size) && _bufferCache.HasGpuDirtyPages(address, size)) ||
+            (!CleanReadBytes && _bufferCache.MayHaveGpuDirtyPages(address, size) && _bufferCache.HasGpuDirtyPages(address, size)) ||
             _bufferCache.HasGpuDirtyBytes(address, size) ||
             _imageCache.HasGpuModifiedImageBytes(address, size);
 
         private bool IsGpuOwnedForResidentRead(ulong address, ulong size, bool clean) =>
             _bufferCache.HasGpuDirtyBytes(address, size) ||
-            (clean && (_bufferCache.HasGpuDirtyPages(address, size) || _imageCache.HasGpuModifiedImageBytes(address, size)));
+            (clean && ((!CleanReadBytes && _bufferCache.HasGpuDirtyPages(address, size)) || _imageCache.HasGpuModifiedImageBytes(address, size)));
 
         private bool ReadWordOnResolveWorker(ulong address, out uint word)
         {
@@ -653,8 +660,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (clean || !IsCleanReadPage(address, size))
             {
                 if (!_guestMemory.CanRead(address, size) ||
-                    _bufferCache.HasGpuDirtyBytes(address, size) ||
-                    (clean && (_bufferCache.HasGpuDirtyPages(address, size) || _imageCache.HasGpuModifiedImageBytes(address, size))))
+                    IsGpuOwnedForResidentRead(address, size, clean))
                 {
                     NoteRefreshRefusal("render_refused");
                     return false;

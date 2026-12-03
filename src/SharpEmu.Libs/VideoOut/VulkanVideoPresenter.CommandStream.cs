@@ -473,7 +473,9 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool IsGpuOwnedForWorkerRead(ulong address, ulong size) => _bufferCache.HasGpuDirtyBytes(address, size);
 
         private bool IsGpuOwnedForWorkerCleanRead(ulong address, ulong size) =>
-            (_bufferCache.MayHaveGpuDirtyPages(address, size) && _bufferCache.HasGpuDirtyPages(address, size)) || _bufferCache.HasGpuDirtyBytes(address, size);
+            (CleanReadBytes ? _imageCache.HasGpuModifiedImageBytes(address, size)
+                : _bufferCache.MayHaveGpuDirtyPages(address, size) && _bufferCache.HasGpuDirtyPages(address, size)) ||
+            _bufferCache.HasGpuDirtyBytes(address, size);
 
         private bool IsPendingForWorker(ulong address, ulong size)
         {
