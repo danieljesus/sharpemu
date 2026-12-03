@@ -54,6 +54,8 @@ public sealed class ComputeTickets : IDisposable
 
     internal sealed class Ticket
     {
+        // How the worker resolved it (cache outcome, fast-path outcome), for the verify mismatch log.
+        public string? Resolution;
         public object? Owner;
         public ulong Address;
         public ComputeStageRegisters Compute = null!;
@@ -78,6 +80,7 @@ public sealed class ComputeTickets : IDisposable
         public void Reset()
         {
             Owner = null;
+            Resolution = null;
             Compute = null!;
             Kept = null;
             Entry = null;
@@ -126,6 +129,7 @@ public sealed class ComputeTickets : IDisposable
         _endWorker = endWorker;
         _validate = validate;
         Verify = verify;
+        SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.TraceOutputs |= verify;
         _threads = [];
         if (workers > 0)
         {

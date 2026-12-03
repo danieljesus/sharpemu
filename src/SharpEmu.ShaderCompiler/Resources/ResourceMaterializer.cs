@@ -195,6 +195,18 @@ public static partial class ResourceMaterializer
 
     public static MaterializationTally.Outcome LastFastOutcome => _lastFastOutcome;
 
+    // Verify diagnostics: the raw program words of every buffer, as evaluated before a specialization memo clears
+    // the slots it holds, for the ticket mismatch log.
+    public static bool TraceOutputs;
+
+    [ThreadStatic]
+    private static string? _lastOutputWords;
+
+    public static string? LastOutputWords => _lastOutputWords;
+
+    [ThreadStatic]
+    private static System.Text.StringBuilder? _traceBuilder;
+
     public static bool LastRevalidateRefused => _lastRevalidateRefused;
 
     // A fast snapshot is still current when its plan evaluates to the same words again; null when
@@ -417,6 +429,8 @@ public static partial class ResourceMaterializer
         refused = false;
         failure = ResourceMaterializationFailure.Other;
         _lastFastOutcome = MaterializationTally.Outcome.FastFallback;
+        _lastOutputWords = null;
+        MaterializationProgram.Trace = TraceOutputs ? (_traceBuilder ??= new()).Clear() : null;
         if (plan.RequiresSpecializationMemory && inputs.ReadCleanMemory is null)
         {
             return false;
@@ -491,6 +505,18 @@ public static partial class ResourceMaterializer
         }
 
         var buffers = new uint[bufferCount][];
+        if (TraceOutputs)
+        {
+            var trace = new System.Text.StringBuilder(memo is null ? "memo=no" : "memo=yes");
+            for (var index = 0; index < bufferCount; index++)
+            {
+                trace.Append(' ').Append(index).Append(':');
+                foreach (var word in output.Source(index)) trace.Append(word.ToString("X8")).Append(',');
+            }
+
+            trace.Append(" steps=").Append(MaterializationProgram.Trace);
+            _lastOutputWords = trace.ToString();
+        }
         for (var index = 0; index < bufferCount; index++)
         {
             var words = output.Source(index);

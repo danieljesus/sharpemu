@@ -1285,6 +1285,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
         ticket.Program = program;
         ticket.Source = source;
+        if (Tickets is { Verify: true })
+            ticket.Resolution = $"fast={SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.LastFastOutcome} reads={ticket.Reads.Count} " +
+                $"words=[{SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.LastOutputWords}] log=[{DescribeReads(ticket.Reads)}]";
     }
 
     // On the command thread: the kept program a direct dispatch would rebind, when a deferred dispatch worker may rebind it
@@ -1378,6 +1381,19 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     {
         var program = ticket.Program!;
         var source = ticket.Source!;
+        var resolution = ticket.Resolution;
+        List<ulong>? cleanReads = null;
+        if (tickets.Verify)
+        {
+            cleanReads = [];
+            for (var index = 0; index < ticket.Reads.Count; index++)
+            {
+                var bytes = ticket.Reads.Bytes(index, out var address);
+                if (!ticket.Reads.IsClean(index)) continue;
+                for (var offset = 0; offset < bytes.Length; offset += sizeof(uint)) cleanReads.Add(address + (ulong)offset);
+            }
+        }
+
         tickets.Recycle(ticket);
         if (!tickets.Verify)
         {
@@ -1391,12 +1407,28 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         if (!same && Interlocked.Increment(ref _ticketMismatchLogs) <= 16)
         {
             Console.Error.WriteLine($"[GPU][WARN][TICKET_MISMATCH] hash=0x{serial.Input.Stage.Program?.Hash:X16} initiator=0x{dispatchInitiator:X} groups={dimensionX}x{dimensionY}x{dimensionZ} " +
-                $"differs={DescribeRebindDifference(program, source, serial, kept.Source!)}");
+                $"differs={DescribeRebindDifference(program, source, serial, kept.Source!)} ticket={resolution} serial_fast={SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.LastFastOutcome} " +
+                $"serial_words=[{SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.LastOutputWords}] " +
+                $"clean_now=[{string.Join("; ", cleanReads!.Select(address => $"{address:X} {_host.DescribeCleanRead(address)}"))}]");
         }
         return serial;
     }
 
     private static long _ticketMismatchLogs;
+
+    // The reads a ticket's worker logged, for the verify mismatch log.
+    private static string DescribeReads(GpuCommands.ResolveReadLog reads)
+    {
+        var text = new System.Text.StringBuilder();
+        for (var index = 0; index < reads.Count; index++)
+        {
+            var bytes = reads.Bytes(index, out var address);
+            text.Append(FormattableString.Invariant($"{address:X}+{bytes.Length}{(reads.IsClean(index) ? "c" : "")}:"));
+            text.Append(Convert.ToHexString(bytes[..Math.Min(bytes.Length, 64)])).Append(' ');
+        }
+
+        return text.ToString();
+    }
 
     // Which part of a verified ticket differs from the serial rebind, for the mismatch log.
     private static string DescribeRebindDifference(ComputeProgram ticket, ShaderSource ticketSource, ComputeProgram serial, ShaderSource serialSource)

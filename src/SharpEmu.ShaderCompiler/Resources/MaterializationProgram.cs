@@ -704,8 +704,13 @@ internal sealed partial class MaterializationProgram
         return order != 0 ? order : left.Target.CompareTo(right.Target);
     }
 
+    // Verify diagnostics (ResourceMaterializer.TraceOutputs): every read step of a run, for the ticket mismatch log.
+    [ThreadStatic]
+    internal static System.Text.StringBuilder? Trace;
+
     private static void ReadLevel(ReadStep[] reads, ResourceRuntimeInputs inputs, Scratch scratch)
     {
+        Trace?.Append('|');
         var values = scratch.Values;
         var valid = scratch.Valid;
         scratch.Count = 0;
@@ -715,6 +720,7 @@ internal sealed partial class MaterializationProgram
             var buffer = read.Kind == ScalarValueKind.ScalarBufferWord;
             if (!valid[read.Low] || !valid[read.High] || (buffer && (!valid[read.Records] || !valid[read.Word3])) || (read.Offset >= 0 && !valid[read.Offset]))
             {
+                Trace?.Append(FormattableString.Invariant($"s{read.Target} "));
                 continue;
             }
 
@@ -725,8 +731,10 @@ internal sealed partial class MaterializationProgram
             switch (RuntimeValueEvaluator.ResolveRawAddress(read.Kind, baseAddress, high, records, read.Immediate, offset, out var address))
             {
                 case RuntimeValueEvaluator.RawAddress.Failed:
+                    Trace?.Append(FormattableString.Invariant($"f{read.Target} "));
                     continue;
                 case RuntimeValueEvaluator.RawAddress.Zero:
+                    Trace?.Append(FormattableString.Invariant($"z{read.Target}:{baseAddress:X}/{high:X}/{records:X}+{read.Immediate:X}+{offset:X} "));
                     values[read.Target] = 0;
                     valid[read.Target] = true;
                     continue;
@@ -796,6 +804,15 @@ internal sealed partial class MaterializationProgram
             }
 
             start = end;
+        }
+
+        if (Trace is { } trace)
+        {
+            for (var index = 0; index < count; index++)
+            {
+                var target = targets[index];
+                trace.Append(FormattableString.Invariant($"r{target}@{addresses[index]:X}={values[target]:X}{(valid[target] ? "" : "!")} "));
+            }
         }
     }
 

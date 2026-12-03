@@ -228,9 +228,13 @@ internal sealed partial class MaterializationProgram
                 var successors = _successors[block];
                 if (condition >= 0 && Evaluate(condition, inputs, clean, scratch))
                 {
+                    Trace?.Append(FormattableString.Invariant($"b{block}={scratch.Values[condition]:X} "));
                     pending[count++] = successors[(uint)scratch.Values[condition] != 0 ? 0 : 1];
                     continue;
                 }
+
+                if (condition >= 0)
+                    Trace?.Append(FormattableString.Invariant($"b{block}=? "));
 
                 foreach (var successor in successors)
                 {
@@ -240,7 +244,15 @@ internal sealed partial class MaterializationProgram
 
             if (_guarded && !GuardHolds(inputs, clean, scratch))
             {
+                Trace?.Append("guard_failed ");
                 Array.Fill(active, true);
+            }
+
+            if (Trace is { } trace)
+            {
+                trace.Append("active=");
+                foreach (var on in active) trace.Append(on ? '1' : '0');
+                trace.Append(' ');
             }
         }
 
@@ -256,6 +268,7 @@ internal sealed partial class MaterializationProgram
                 {
                     if (!Evaluate(_writtenWords[word], inputs, clean, scratch))
                     {
+                        Trace?.Append(FormattableString.Invariant($"gfail_eval{word} preds={predicateReads.Length} "));
                         return false;
                     }
                 }
@@ -264,8 +277,22 @@ internal sealed partial class MaterializationProgram
                 if (ResourceBranchWriteGuard.Reaches((uint)values[_writtenWords[at]], (uint)values[_writtenWords[at + 1]],
                     (uint)values[_writtenWords[at + 2]], (uint)values[_writtenWords[at + 3]], predicateReads))
                 {
+                    if (Trace is { } trace)
+                    {
+                        trace.Append(FormattableString.Invariant($"gfail_reach{at} preds="));
+                        foreach (var read in predicateReads) trace.Append(FormattableString.Invariant($"{read:X},"));
+                        trace.Append(' ');
+                    }
+
                     return false;
                 }
+            }
+
+            if (Trace is { } passed)
+            {
+                passed.Append(FormattableString.Invariant($"guard_const={_guardFails} preds="));
+                foreach (var read in predicateReads) passed.Append(FormattableString.Invariant($"{read:X},"));
+                passed.Append(' ');
             }
 
             return !_guardFails;
@@ -415,6 +442,7 @@ internal sealed partial class MaterializationProgram
             }
         }
 
+        Trace?.Append("evaluated_active ");
         return RuntimeValueEvaluator.EvaluateActiveSources(plan, inputs);
     }
 }
