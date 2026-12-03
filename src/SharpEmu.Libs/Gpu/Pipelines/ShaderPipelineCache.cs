@@ -1401,7 +1401,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             return program;
         }
 
+        var cleanBefore = string.Join(",", cleanReads!.Select(address => _host.CleanTestNow(address)));
+        _host.TakeCleanRefusals();
         var serial = RebindComputeProgram(kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ);
+        var serialRefusals = _host.TakeCleanRefusals();
         var same = SameRebind(program, source, serial, kept.Source!);
         tickets.NoteVerify(same);
         if (!same && Interlocked.Increment(ref _ticketMismatchLogs) <= 16)
@@ -1409,6 +1412,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             Console.Error.WriteLine($"[GPU][WARN][TICKET_MISMATCH] hash=0x{serial.Input.Stage.Program?.Hash:X16} initiator=0x{dispatchInitiator:X} groups={dimensionX}x{dimensionY}x{dimensionZ} " +
                 $"differs={DescribeRebindDifference(program, source, serial, kept.Source!)} ticket={resolution} serial_fast={SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.LastFastOutcome} " +
                 $"serial_words=[{SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.LastOutputWords}] " +
+                $"clean_before=[{cleanBefore}] serial_refusals=[{serialRefusals}] " +
                 $"clean_now=[{string.Join("; ", cleanReads!.Select(address => $"{address:X} {_host.DescribeCleanRead(address)}"))}]");
         }
         return serial;

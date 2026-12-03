@@ -289,6 +289,27 @@ internal static unsafe partial class VulkanVideoPresenter
             $"pending={_translation.PendingWrites is { } pending && pending.TryGetPending(address, sizeof(uint), out _)} " +
             $"shadow={_commandThread is { } thread && thread.HasShadow(address, sizeof(uint))} stores={_commandThread is { } owner && owner.HasPendingStores(address, sizeof(uint))}";
 
+        [ThreadStatic]
+        private static System.Text.StringBuilder? _cleanRefusals;
+
+        private void NoteCleanRefusal(ulong address, string reason)
+        {
+            if (ResourceMaterializer.TraceOutputs && !OnResolveWorker)
+                (_cleanRefusals ??= new()).Append(FormattableString.Invariant($"{address:X}:{reason} "));
+        }
+
+        public string? TakeCleanRefusals()
+        {
+            var text = _cleanRefusals?.ToString();
+            _cleanRefusals?.Clear();
+            return text;
+        }
+
+        public string CleanTestNow(ulong address) =>
+            $"{(_bufferCache.MayHaveGpuDirtyPages(address, sizeof(uint)) ? "P" : "")}{(_bufferCache.HasGpuDirtyPages(address, sizeof(uint)) ? "p" : "")}" +
+            $"{(_bufferCache.HasGpuDirtyBytes(address, sizeof(uint)) ? "b" : "")}{(_imageCache.HasGpuModifiedImageBytes(address, sizeof(uint)) ? "i" : "")}" +
+            $"{(OnCommandThread && IsPendingOnCommandThread(address, sizeof(uint)) ? "w" : "")}{(HasPendingMemoryPublication(address, sizeof(uint)) ? "u" : "")}";
+
         private bool RefuseResourceRead(string reason)
         {
             if (TryRefuseStrictRead()) return false;
@@ -303,9 +324,21 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             using var profile = ResourceMaterializationProfile.Measure(ResourceMaterializationProfile.Phase.CleanGuestRead);
             word = 0;
-            if (ResourceMaterializer.SpeculativeReadRefused || !CompletePendingPublicationsForResourceRead(address, sizeof(uint))) return false;
+            if (ResourceMaterializer.SpeculativeReadRefused)
+            {
+                NoteCleanRefusal(address, "speculative");
+                return false;
+            }
+
+            if (!CompletePendingPublicationsForResourceRead(address, sizeof(uint)))
+            {
+                NoteCleanRefusal(address, "publication");
+                return false;
+            }
+
             if (!_guestMemory.CanRead(address, sizeof(uint)))
             {
+                NoteCleanRefusal(address, "unreadable");
                 return RefuseResourceRead("unreadable");
             }
 
@@ -334,12 +367,14 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (IsGpuOwnedForCleanRead(address, sizeof(uint)) || (OnCommandThread && IsPendingOnCommandThread(address, sizeof(uint))))
             {
+                if (ResourceMaterializer.TraceOutputs) NoteCleanRefusal(address, "owned=" + CleanTestNow(address));
                 return false;
             }
 
             Span<byte> bytes = stackalloc byte[sizeof(uint)];
             if (!(OnCommandThread ? _commandThread!.ReadOverlay(address, bytes) : _guestMemory.TryRead(address, bytes)))
             {
+                NoteCleanRefusal(address, "overlay");
                 return false;
             }
 

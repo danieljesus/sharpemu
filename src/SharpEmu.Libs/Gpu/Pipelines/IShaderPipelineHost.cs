@@ -155,6 +155,11 @@ internal interface IShaderPipelineHost
     // For an error report: why a clean read of the dword can fail (mapping and GPU ownership).
     string DescribeCleanRead(ulong address) => "";
 
+    // Verify diagnostics: the command thread's clean test of a dword now, and the clean reads it refused since the last call.
+    string CleanTestNow(ulong address) => "";
+
+    string? TakeCleanRefusals() => null;
+
     // Copies guest bytes the CPU already holds, without synchronizing. False when the GPU
     // may own the range (or, for a clean read, when a clean word read would be refused);
     // the resource cache then re-materializes instead of trusting a stale copy.
