@@ -1421,7 +1421,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     private static long _ticketMismatchLogs;
 
-    // Verify exposure: every 20000 verified tickets, the total and those of the two programs the write guard race hit.
+    // Verify exposure: every 2000 verified tickets, the total and those of the two programs the write guard race hit.
     private static long _verifiedTickets;
     private static long _verified7Dcf;
     private static long _verifiedD6B7;
@@ -1431,7 +1431,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         if (hash == 0x7DCF62140321DF5E) Interlocked.Increment(ref _verified7Dcf);
         else if (hash == 0xD6B76F99341CDF40) Interlocked.Increment(ref _verifiedD6B7);
         var total = Interlocked.Increment(ref _verifiedTickets);
-        if (total % 20000 == 0)
+        if (total % 2000 == 0)
             Console.Error.WriteLine(FormattableString.Invariant(
                 $"[GPU][INFO][TICKET_VERIFY] verified={total} h7DCF={Volatile.Read(ref _verified7Dcf)} hD6B7={Volatile.Read(ref _verifiedD6B7)} mismatches={Volatile.Read(ref _ticketMismatchLogs)}"));
     }
