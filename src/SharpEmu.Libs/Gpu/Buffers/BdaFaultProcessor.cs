@@ -16,7 +16,7 @@ namespace SharpEmu.Libs.Gpu.Buffers;
 public sealed unsafe class BdaFaultProcessor : IDisposable
 {
     private const int MaxPendingFaults = 8;
-    private const uint MaxPageFaults = 16384;
+    internal const uint MaxPageFaults = 16384;
     private const ulong PageFaultAreaSize = MaxPageFaults * sizeof(ulong);
 
     private static long _reportedFaults;

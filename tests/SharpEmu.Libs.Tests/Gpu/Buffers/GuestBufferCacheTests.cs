@@ -1814,8 +1814,9 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
     public void ProcessFaultBufferPreservesRequestsBeyondOutputCapacity()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
-        using var harness = new CacheHarness(_vulkan);
-        const int pageCount = 1056;
+        // One scan reports MaxPageFaults - 1 pages; the 33 past them stay in the bitmap for the next scan.
+        const int pageCount = (int)BdaFaultProcessor.MaxPageFaults + 32;
+        using var harness = new CacheHarness(_vulkan, backingBytes: (ulong)(pageCount + 64) * Page);
         var address = harness.MapBacked((ulong)(pageCount + 32) * Page, ReadWrite);
         var firstPage = ((address / Page) + 31) & ~31UL;
         var bitmap = Enumerable.Repeat((byte)255, pageCount / 8).ToArray();
@@ -1830,7 +1831,7 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         });
 
         var remaining = harness.ReadBack(harness.Cache.FaultBuffer, firstPage / 8, (ulong)bitmap.Length);
-        Assert.Equal(pageCount - 1023, remaining.Sum(value => System.Numerics.BitOperations.PopCount((uint)value)));
+        Assert.Equal(pageCount - ((int)BdaFaultProcessor.MaxPageFaults - 1), remaining.Sum(value => System.Numerics.BitOperations.PopCount((uint)value)));
         harness.Worker.Run(() =>
         {
             harness.Cache.ProcessFaultBuffer();
