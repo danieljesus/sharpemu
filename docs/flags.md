@@ -616,7 +616,15 @@ Juego: GTA VI, escena de la cárcel (autoguardado), con el paquete de tickets en
 | `INDIRECT3_TICKETS` | off | OFF | rendimiento | Tickets para el DispatchIndirect de 3 dwords y paso de SET_BASE en el escaneo | Sin ganancia: el 90 % del coste ind3 son planes slow_img, que no pueden tomar ticket [commits 57280533, 528c79e2] | Libs/Gpu/Pipelines/ComputeTickets.cs |
 | `SERIAL_COST` | off | Sonda | sonda | Coste en serie del hilo de órdenes por clase (ms, ghz, esperas, tramos de materialización, lecturas, forma de transacciones, `_rt`, ind_img, block_refusals) | Diagnóstico del 2026-12-04; scripts serialcost.py/panel.py | Libs/Gpu/Pipelines/ShaderPipelineCache.cs |
 
-Nota de medida: `PROFILE_RENDER=1` activa también VulkanCommandProfile (`[PERF][GPU_INTERVAL]`): GPU ~180 ms/fot ≈ 24–31 % de ocupación en la cárcel, no limita. Con `PROFILE_RENDER` (o `PROFILE_PERFORMANCE`) salen además `inline_causes` en ms, `heap_prepare`, `stale_textures`, `lookup_bumps` e `IMAGE_CHURN`.
+Ideas descartadas por medida en GTA VI (sin interruptor):
+
+| Idea | Origen | Medida | Veredicto |
+|---|---|---|---|
+| Segundo hash de 64 bits en vez de `SameWords` en el acierto por contenido del memo de etapa | Revisión 2026-11-09, idea 2 (AnyPS5 #17226) | l81 (2026-12-05): búsqueda por contenido 1,8–4,9 µs en el render; búsqueda + reutilización del memo ≈ 57 ms/fot de ~174 ms/fot de DescriptorPreparation con acierto | **Descartada por techo** (~10 ms/fot como máximo); además dejaría de ser exacta |
+| Vía rápida del memo por época de imágenes / `_lookupGeneration` | Revisión 2026-11-10, idea 7 (AnyPS5 #12745) | l81: mismo techo; el «último» se pierde por arrays de palabras nuevos (81–98 %), no por la comprobación de frescura | **Descartada por techo** |
+| `CARRY_WRITES` como palanca de las rodajas cortas | m28–m31 (2026-12-02) | l79: rodajas cortas 50 % cerradas por corte y 50 % por vaciado; 60 % de sus elementos en rodajas de 1–2 | Aparcada: techo ≤ ~110 ms/fot de render y, como en m31, los cortes quitados pasan a vaciado |
+
+Nota de medida: con `PROFILE_RENDER=1` salen además (desde 2026-12-05) `unit:*` y `short_slice_len:cut|drain:<n>`, `item_phases` (fases del render por elemento suelto, en línea, unido y Run), `memo_lookups`, `descriptor_ops` por contexto y `by_host` en STAGE_MEMO [commits e11f2e7c, 9ce3bab2, 92860687 del privado]. `PROFILE_RENDER=1` activa también VulkanCommandProfile (`[PERF][GPU_INTERVAL]`): GPU ~180 ms/fot ≈ 24–31 % de ocupación en la cárcel, no limita. Con `PROFILE_RENDER` (o `PROFILE_PERFORMANCE`) salen además `inline_causes` en ms, `heap_prepare`, `stale_textures`, `lookup_bumps` e `IMAGE_CHURN`.
 
 ## 2. Ideas ya probadas o descartadas
 
