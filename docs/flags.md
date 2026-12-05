@@ -603,6 +603,21 @@ Juego de trabajo: GTA VI (escena de la cárcel con autoguardado), modo rendimien
 | `CARRY_WRITES` | off | OFF | rendimiento | Mantiene dentro de una rodaja los stores simples del procesador de comandos | Sin medir; no forma parte del paquete [commit aabb032a] | Libs/VideoOut/VulkanVideoPresenter.CommandThread.cs:1218 |
 | `DISABLE_CACHE_LINE_REWRITE` | off | Sonda | sonda | Apaga la reescritura en carga de CLZERO/CLWB/MONITORX (2293 sitios en GTA VI) | Control positivo del contador de #UD (` ud=` en la línea videoout): sin ella 7206 traps de CLZERO y ~1100 de amdcompat por línea; con ella 0 [bitácora 2026-12-03, commit 64ac94a5] | Core/Loader/CacheLineRewrite.cs:20 |
 
+### GTA VI: hilo de órdenes y render (fork privado `gta6/forks`, 2026-12-04/05)
+
+Juego: GTA VI, escena de la cárcel (autoguardado), con el paquete de tickets encendido. Todas **opt-in**; solo medidas en la cárcel. Método: panel de medidas por build (fotograma en régimen = mediana del p50 con > 5 000 draws tras 300 líneas de escena; ms por fotograma por partida) y previsión escrita antes de cada cambio [bitácora 2026-12-04/05].
+
+| Interruptor | Def. | Estado | Tipo | Qué hace | Por qué | Dónde |
+|---|---|---|---|---|---|---|
+| `STAGE_MEMO_PATCH` | off | OFF | rendimiento | `1`: un memo de etapa rancio no se descarta; solo se re-resuelven las texturas que fallan (≤ 32) y luego el conjunto se vuelve a comprobar; `verify` compara con la preparación completa (solo donde la segunda pasada aceptaría) | Las sombras D16/D24S8↔R16 se recrean ~2×/fot y tumbaban ~6 600 memos por ventana (~166 imágenes re-resueltas por ~3 cambiadas). **A-B-A limpio l75/l76/l77: 633 / 770 / 629 ms → fotograma −137 a −141 ms (−18 %), FPS 1,3 → 1,6–1,7**; ResolveImages tras rancio ~110 → 12 ms/fot, DescriptorPreparation ~255 → 159. verify l73: 0 discrepancias. Cayó una vez antes del arreglo de KeepsTextureSet (l71); limpio después (l74, l75, l77) [commits b2f93122, 0df8dc1e, fb5ec9c8] | Libs/VideoOut/VulkanVideoPresenter.Descriptors.cs |
+| `MATERIAL_BLOCK` | off | OFF | rendimiento | Las claves de una tabla de material (imágenes indirectas) salen de una sola comprobación limpia de su tramo; `gather` lee solo los offsets; `verify` compara con las lecturas por palabra | Bucle de claves de slow_img 86 → 33 ns/offset; slow_img 537–600 → 416 µs/rebind (l47/l48). Carrera vigilada (rechazo tras leer) 0 en 4,55 M bloques. No mueve el fotograma: el render limita [commits a95e4f96, 2296e7b3, c90a2874] | ShaderCompiler/Resources/ResourceMaterializer.cs |
+| `COMPILED_INDIRECT` | off | OFF | rendimiento | Transacción compilada para planes cuya única estructura son imágenes indirectas; `verify` ejecuta ambas y usa el evaluador | Fuentes de slow_img 89 → 58 ms/fot (l49→l52); verify 0 discrepancias en 956 656 (l51) y 964 383 (l57) [commit 3e35efa6] | ShaderCompiler/Resources/CompiledResourceTransaction.cs |
+| `GROUP_BY_BASE` | off | OFF | rendimiento | La transacción compilada agrupa las lecturas de cada base en orden de dirección, no solo las emitidas seguidas | Lecturas sueltas por rebind ~506 → 70; fuentes 67 → 42–44 ms/fot (l54→l58/l59) [commit bc11f078] | ShaderCompiler/Resources/CompiledResourceTransaction.cs |
+| `INDIRECT3_TICKETS` | off | OFF | rendimiento | Tickets para el DispatchIndirect de 3 dwords y paso de SET_BASE en el escaneo | Sin ganancia: el 90 % del coste ind3 son planes slow_img, que no pueden tomar ticket [commits 57280533, 528c79e2] | Libs/Gpu/Pipelines/ComputeTickets.cs |
+| `SERIAL_COST` | off | Sonda | sonda | Coste en serie del hilo de órdenes por clase (ms, ghz, esperas, tramos de materialización, lecturas, forma de transacciones, `_rt`, ind_img, block_refusals) | Diagnóstico del 2026-12-04; scripts serialcost.py/panel.py | Libs/Gpu/Pipelines/ShaderPipelineCache.cs |
+
+Nota de medida: `PROFILE_RENDER=1` activa también VulkanCommandProfile (`[PERF][GPU_INTERVAL]`): GPU ~180 ms/fot ≈ 24–31 % de ocupación en la cárcel, no limita. Con `PROFILE_RENDER` (o `PROFILE_PERFORMANCE`) salen además `inline_causes` en ms, `heap_prepare`, `stale_textures`, `lookup_bumps` e `IMAGE_CHURN`.
+
 ## 2. Ideas ya probadas o descartadas
 
 | Idea | Origen | Propuesta | Dónde | Resultado | Decisión |
