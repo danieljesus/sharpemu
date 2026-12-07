@@ -436,6 +436,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             return true;
         }
 
+        if (MapInvalidatesLookups) NoteUnbackedChain(range.Address, range.End);
+
         foreach (var candidate in candidates)
         {
             if (_slots.TryGet(candidate) is { } image && (image.IsGpuModified || image.Uses.RenderTarget || image.Uses.Storage))

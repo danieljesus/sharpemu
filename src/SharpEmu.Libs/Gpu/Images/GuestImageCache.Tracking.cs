@@ -907,6 +907,70 @@ public sealed partial class GuestImageCache
     }
 
     // The guest unmapped the range: drop its metadata and every image in it without a readback.
+    // SHARPEMU_MAP_INVALIDATES_LOOKUPS (on; =0 turns it off): a guest mapping over the whole-chain range of a streamed lookup
+    // that found it not backed is a lookup event over that range. A streamed texture's lookup takes the whole chain once its
+    // range is backed (HoldsWholeChain); without the event a remembered lookup or a stage memo kept the resident-levels image
+    // long after the whole chain was mapped (GTA VI: render-thread stage memos up to ~1,100 frames). Only mappings over a
+    // recorded unbacked chain are events, so the ring of lookup events is not flooded by the many mappings over no image.
+    internal static readonly bool MapInvalidatesLookups = Environment.GetEnvironmentVariable("SHARPEMU_MAP_INVALIDATES_LOOKUPS") != "0";
+
+    // The whole-chain ranges of streamed lookups that found them not backed, by 1 MiB region (written under the lock by the
+    // lookup).
+    private readonly Dictionary<ulong, List<(ulong Begin, ulong End)>> _unbackedChains = new();
+    private int _unbackedChainCount;
+    private const int UnbackedChainLimit = 1 << 16;
+
+    private void NoteUnbackedChain(ulong begin, ulong end)
+    {
+        // Past the limit, every mapping is an event (conservative) until the set is rebuilt.
+        if (end <= begin || _unbackedChainCount >= UnbackedChainLimit) return;
+        var region = begin >> ImagePageOwnerTable.PageBits;
+        if (!_unbackedChains.TryGetValue(region, out var list)) _unbackedChains[region] = list = new List<(ulong, ulong)>(2);
+        foreach (var known in list)
+            if (known.Begin == begin && known.End == end) return;
+        list.Add((begin, end));
+        _unbackedChainCount++;
+    }
+
+    private bool TakeUnbackedChains(ulong begin, ulong end)
+    {
+        if (_unbackedChainCount >= UnbackedChainLimit)
+        {
+            _unbackedChains.Clear();
+            _unbackedChainCount = 0;
+            return true;
+        }
+
+        var found = false;
+        // A chain starts at most a few regions before a mapping it overlaps; chains are keyed by their first region.
+        var first = (begin >> ImagePageOwnerTable.PageBits) - Math.Min(begin >> ImagePageOwnerTable.PageBits, 64UL);
+        var last = (end - 1) >> ImagePageOwnerTable.PageBits;
+        for (var region = first; region <= last; region++)
+        {
+            if (!_unbackedChains.TryGetValue(region, out var list)) continue;
+            for (var index = list.Count - 1; index >= 0; index--)
+            {
+                if (list[index].Begin < end && begin < list[index].End)
+                {
+                    list.RemoveAt(index);
+                    _unbackedChainCount--;
+                    found = true;
+                }
+            }
+
+            if (list.Count == 0) _unbackedChains.Remove(region);
+        }
+
+        return found;
+    }
+
+    void IGuestImageStore.NoteMapped(ulong address, ulong size)
+    {
+        if (!MapInvalidatesLookups || !IsValidRange(address, size)) return;
+        using var held = _lock.Hold();
+        if (TakeUnbackedChains(address, address + size)) InvalidateLookups(address, address + size);
+    }
+
     void IGuestImageStore.Unregister(ulong address, ulong size)
     {
         if (!IsValidRange(address, size))

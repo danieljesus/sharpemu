@@ -9,4 +9,10 @@ public interface IGuestImageStore
     bool MarkCpuWrite(ulong address, ulong size);
 
     void Unregister(ulong address, ulong size);
+
+    // A guest mapping was added over this range: lookups whose answer depends on the range being backed (a streamed texture
+    // whose whole mip chain is now mapped) may answer differently.
+    void NoteMapped(ulong address, ulong size)
+    {
+    }
 }

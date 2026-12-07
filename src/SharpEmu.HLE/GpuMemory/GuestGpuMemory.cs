@@ -465,6 +465,9 @@ public sealed class GuestGpuMemory : IDisposable
     private void MarkMappedContent(ulong address, ulong size)
     {
         Interlocked.Increment(ref _mappedContentInvalidations);
+        // After the mapping's permissions are in place and off the mapping thread (it runs on the GPU queue thread when the
+        // mapping thread is another): the image store may take its own lock, which must not delay the guest's mapping.
+        Images?.NoteMapped(address, size);
         var buffers = Buffers?.MarkCpuWrite(address, size) ?? false;
         var images = Images?.MarkCpuWrite(address, size) ?? false;
         if (buffers || images)
