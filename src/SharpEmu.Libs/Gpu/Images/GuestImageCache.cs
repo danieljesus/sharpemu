@@ -431,7 +431,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     private bool HoldsWholeChain(in ImageRequest request, in ImageQueryResults candidates)
     {
         var range = request.Description.Data;
-        if (_backing.IsBackedRange(range.Address, range.Size))
+        if (ChainIsBacked(range))
         {
             return true;
         }
@@ -440,7 +440,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
 
         foreach (var candidate in candidates)
         {
-            if (_slots.TryGet(candidate) is { } image && (image.IsGpuModified || image.Uses.RenderTarget || image.Uses.Storage))
+            if (_slots.TryGet(candidate) is { } image && HoldsChainContents(image))
             {
                 return true;
             }
@@ -448,6 +448,12 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
 
         return false;
     }
+
+    // The two tests of the whole-chain decision, shared by LookUpImage (HoldsWholeChain) and the worker lookup
+    // (HoldsWholeChainForSlice) so the two cannot compute different views.
+    private bool ChainIsBacked(GuestSpan range) => _backing.IsBackedRange(range.Address, range.Size);
+
+    private static bool HoldsChainContents(CachedImage image) => image.IsGpuModified || image.Uses.RenderTarget || image.Uses.Storage;
 
     // Uploads guest changes of an image that was found earlier.
     public void RefreshImage(ResourceSlotIdentifier imageIdentifier)

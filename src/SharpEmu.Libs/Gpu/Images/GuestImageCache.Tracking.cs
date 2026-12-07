@@ -915,8 +915,9 @@ public sealed partial class GuestImageCache
     internal static readonly bool MapInvalidatesLookups = Environment.GetEnvironmentVariable("SHARPEMU_MAP_INVALIDATES_LOOKUPS") != "0";
 
     // The whole-chain ranges of streamed lookups that found them not backed, by 1 MiB region (written under the lock by the
-    // lookup).
+    // lookup), and the ones worker lookups found (under the read lock), moved in by the next writer.
     private readonly Dictionary<ulong, List<(ulong Begin, ulong End)>> _unbackedChains = new();
+    private readonly System.Collections.Concurrent.ConcurrentQueue<(ulong Begin, ulong End)> _pendingUnbackedChains = new();
     private int _unbackedChainCount;
     private const int UnbackedChainLimit = 1 << 16;
 
@@ -930,6 +931,11 @@ public sealed partial class GuestImageCache
             if (known.Begin == begin && known.End == end) return;
         list.Add((begin, end));
         _unbackedChainCount++;
+    }
+
+    private void DrainPendingUnbackedChains()
+    {
+        while (_pendingUnbackedChains.TryDequeue(out var chain)) NoteUnbackedChain(chain.Begin, chain.End);
     }
 
     private bool TakeUnbackedChains(ulong begin, ulong end)
@@ -968,6 +974,7 @@ public sealed partial class GuestImageCache
     {
         if (!MapInvalidatesLookups || !IsValidRange(address, size)) return;
         using var held = _lock.Hold();
+        DrainPendingUnbackedChains();
         if (TakeUnbackedChains(address, address + size)) InvalidateLookups(address, address + size);
     }
 

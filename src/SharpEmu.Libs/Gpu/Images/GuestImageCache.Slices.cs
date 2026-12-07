@@ -122,6 +122,15 @@ public sealed partial class GuestImageCache
         if (!TryReuseLookupForSlice(ref request, exactFormat, out result))
         {
             var candidates = CollectImagesInRange(request.Description.Data.Address, request.Description.Data.Size);
+            // The same whole-chain decision and rebase as LookUpImage (SHARPEMU_SLICE_WHOLE_CHAIN, on; =0 turns it off).
+            // Without them a streamed texture resolved here viewed the whole-chain image from its level 0 while the render
+            // thread's lookup, and the lookup memo shared with it, viewed it from the request's first level: the view's base
+            // level went 0 <-> N with whether the shared lookup memo held.
+            if (SliceWholeChain && request.Description.FirstLevel != 0 && HoldsWholeChainForSlice(request, candidates))
+            {
+                request = ImageRequestBuilders.WithWholeMipChain(request);
+            }
+
             foreach (var candidate in candidates)
             {
                 if (HasSameBacking(_slots[candidate].Description, request.Description, exactFormat))
@@ -161,6 +170,16 @@ public sealed partial class GuestImageCache
             if (viewMip >= 0)
             {
                 request.View = request.View with { BaseLevel = (uint)viewMip };
+            }
+            else if (SliceWholeChain)
+            {
+                if (resolved.Description.FirstLevel > request.Description.FirstLevel)
+                {
+                    result = ResourceSlotIdentifier.Invalid;
+                    return SliceLookupFailed(SliceLookupFailure.Resources, request.Role);
+                }
+
+                request.View = ImageRequestBuilders.RebaseView(request.View, request.Description.FirstLevel - resolved.Description.FirstLevel);
             }
 
             if (viewLayer >= 0)
@@ -324,6 +343,20 @@ public sealed partial class GuestImageCache
         }
 
         return true;
+    }
+
+    internal static readonly bool SliceWholeChain = Environment.GetEnvironmentVariable("SHARPEMU_SLICE_WHOLE_CHAIN") != "0";
+
+    // HoldsWholeChain under the read lock: the same tests; an unbacked chain goes to a queue the next writer moves into the
+    // unbacked-chain set, so a mapping over a chain only workers looked up is still a lookup event.
+    private bool HoldsWholeChainForSlice(in ImageRequest request, List<ResourceSlotIdentifier> candidates)
+    {
+        var range = request.Description.Data;
+        if (ChainIsBacked(range)) return true;
+        if (MapInvalidatesLookups) _pendingUnbackedChains.Enqueue((range.Address, range.End));
+        foreach (var candidate in candidates)
+            if (_slots.TryGet(candidate) is { } image && HoldsChainContents(image)) return true;
+        return false;
     }
 
     private bool TryReuseLookupForSlice(ref ImageRequest request, bool exactFormat, out ResourceSlotIdentifier result)
