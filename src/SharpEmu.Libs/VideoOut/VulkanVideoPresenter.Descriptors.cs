@@ -145,6 +145,10 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private sealed class PreparedStageBindings : IPreparedBindings
         {
+            // The device descriptor generation when BindResources began acquiring this stage's views (workers): a retained
+            // descriptor set is stamped with it (SHARPEMU_RETAINED_SET_ACQUIRE_STAMP).
+            public long AcquiredDescriptorGeneration;
+
             private ShaderStageResources _stage;
             private ShaderProgramInfo _program = null!;
 
@@ -1656,6 +1660,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DescriptorPreparation);
             var stage = (PreparedStageBindings)prepared;
+            if (_worker && RetainedDescriptorPool.AcquireStamp) stage.AcquiredDescriptorGeneration = _deviceInfo.DescriptorGeneration;
             var info = stage.Resources.Info;
             using var stallProfile = DescriptorStallProfile.Measure(DescriptorStallProfile.Operation.Bind, stage.Program.Hash, info.Buffers.Count, info.Images.Count, info.Samplers.Count);
             var owners = _worker ? 0 : _bufferCache.OwnerGeneration;
@@ -2688,6 +2693,13 @@ internal static unsafe partial class VulkanVideoPresenter
                 // A pipeline linked from libraries binds set 0 (vertex), the heap (set 1), then set 2 (pixel): binding a set
                 // with another layout disturbs the sets above it.
                 var vertexWrites = entry.LinkedFromLibraries && pixelWriteStart >= 0 ? pixelWriteStart : writeIndex;
+                if (_worker && RetainedDescriptorPool.AcquireStamp)
+                {
+                    var oldest = long.MaxValue;
+                    foreach (var acquired in stages) oldest = Math.Min(oldest, ((PreparedStageBindings)acquired).AcquiredDescriptorGeneration);
+                    RetainedDescriptorPool.StampGeneration = oldest == long.MaxValue ? 0 : oldest;
+                }
+
                 CommitDescriptorSet(command, bindPoint, entry, 0, entry.SetLayout, in entry.Demand, entry.UsesPushDescriptors,
                     writes[..vertexWrites]);
                 if (entry.UsesBindlessHeap)

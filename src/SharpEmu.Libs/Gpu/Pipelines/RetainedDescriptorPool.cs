@@ -10,6 +10,12 @@ namespace SharpEmu.Libs.Gpu.Pipelines;
 // A slice has exclusive use of this pool until its last submission completes or the slice is discarded.
 internal sealed class RetainedDescriptorPool(DescriptorPool pool)
 {
+    // SHARPEMU_RETAINED_SET_ACQUIRE_STAMP (on; =0 turns it off): a written set is stamped with the generation read when its
+    // stages' views were acquired (StampGeneration, set by the worker before committing), not the one read at commit, so an
+    // image destroyed in between leaves the set stale.
+    internal static readonly bool AcquireStamp = Environment.GetEnvironmentVariable("SHARPEMU_RETAINED_SET_ACQUIRE_STAMP") != "0";
+    [ThreadStatic] internal static long StampGeneration;
+
     private const int MaxSets = 64;
     internal const int MaxKeyWords = 256;
     internal DescriptorPool Pool => pool;
@@ -95,7 +101,7 @@ internal sealed class RetainedDescriptorPool(DescriptorPool pool)
         if (writable.Words.Length < key.Length) writable.Words = new ulong[key.Length];
         DescriptorHeap.WriteSet(device, set, writes);
         key.CopyTo(writable.Words);
-        writable.Generation = generation;
+        writable.Generation = AcquireStamp && StampGeneration != 0 ? Math.Min(StampGeneration, generation) : generation;
         writable.Length = key.Length;
         return true;
     }
