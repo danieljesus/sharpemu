@@ -31,6 +31,44 @@ public sealed partial class GuestImageCache
 
     private readonly LookupEvent[] _lookupEvents = new LookupEvent[LookupEventSlots];
     private int _lookupEventCursor;
+
+    // SHARPEMU_LOOKUP_REGION_STAMPS (on; =0 turns it off): a stage memo whose generation the event ring no longer reaches is
+    // checked against the generation of the last lookup event over each 1 MiB region of its range (the granularity the cache
+    // tracks pages in, ImagePageOwnerTable.PageBits), instead of failing outright. A region is stamped for every event, where
+    // the ring is written, so the stamps can only fail more ranges than the ring would, never fewer. An event over more than
+    // WideEventRegions regions stamps every region at once.
+    private static readonly bool LookupRegionStamps = Environment.GetEnvironmentVariable("SHARPEMU_LOOKUP_REGION_STAMPS") != "0";
+    private const int WideEventRegions = 256;
+    private readonly Dictionary<ulong, ulong> _regionStamps = new();
+    private ulong _wideEventGeneration;
+
+    private void StampRegions(ulong generation, ulong begin, ulong end)
+    {
+        if (end <= begin) return;
+        var first = begin >> ImagePageOwnerTable.PageBits;
+        var last = (end - 1) >> ImagePageOwnerTable.PageBits;
+        if (last - first >= WideEventRegions)
+        {
+            _wideEventGeneration = generation;
+            return;
+        }
+
+        for (var region = first; region <= last; region++) _regionStamps[region] = generation;
+    }
+
+    private bool RegionsUnchangedSince(ulong generation, ulong begin, ulong end)
+    {
+        if (_wideEventGeneration > generation) return false;
+        if (end <= begin) return true;
+        var last = (end - 1) >> ImagePageOwnerTable.PageBits;
+        for (var region = begin >> ImagePageOwnerTable.PageBits; region <= last; region++)
+        {
+            if (_regionStamps.TryGetValue(region, out var stamp) && stamp > generation) return false;
+        }
+
+        return true;
+    }
+
     private static readonly ThreadCounter _totalLookupRevalidations = new();
 
     private LookupMemo[]? _lookups;
@@ -58,6 +96,7 @@ public sealed partial class GuestImageCache
     {
         _lookupGeneration++;
         _lookupEvents[_lookupEventCursor++ & (LookupEventSlots - 1)] = new LookupEvent(_lookupGeneration, begin, end);
+        if (LookupRegionStamps) StampRegions(_lookupGeneration, begin, end);
         _totalGenerationBumps.Increment();
     }
 
@@ -179,7 +218,7 @@ public sealed partial class GuestImageCache
                 return false;
             }
 
-            if (texture.Ranged && (!LookupUnchangedSince(generation, texture.Begin, texture.End) || image is not { Registered: true, Parked: false }))
+            if (texture.Ranged && (!LookupUnchangedSince(generation, texture.Begin, texture.End, stamps: true) || image is not { Registered: true, Parked: false }))
             {
                 return false;
             }
@@ -201,7 +240,9 @@ public sealed partial class GuestImageCache
         return new GuestSpan(begin, end - begin);
     }
 
-    private bool LookupUnchangedSince(ulong generation, ulong begin, ulong end)
+    // stamps: the caller is a stage memo check (RememberedSetHolds), the only one the region stamps answer for past the ring;
+    // every other caller keeps the ring's answer.
+    private bool LookupUnchangedSince(ulong generation, ulong begin, ulong end, bool stamps = false)
     {
         if (generation == _lookupGeneration)
         {
@@ -210,7 +251,7 @@ public sealed partial class GuestImageCache
 
         if (_lookupGeneration - generation > LookupEventSlots)
         {
-            return false;
+            return stamps && LookupRegionStamps && RegionsUnchangedSince(generation, begin, end);
         }
 
         for (var index = _lookupEventCursor - 1; index >= 0 && index > _lookupEventCursor - 1 - LookupEventSlots; index--)
