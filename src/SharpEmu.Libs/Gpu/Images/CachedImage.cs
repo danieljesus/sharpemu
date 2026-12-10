@@ -747,11 +747,17 @@ public sealed unsafe partial class CachedImage : IDisposable
             SType = StructureType.ImageViewMinLodCreateInfoExt,
             MinLod = normalized.MinLod,
         };
+        // A view declares only the attachment uses its own format supports: an image created for rendering can still be read
+        // through a format with no attachment support (E5B9G9R9 on NVIDIA), and such a view is never an attachment.
+        var viewUsage = isStorage ? image.Usage : image.Usage & ~ImageUsageFlags.StorageBit;
+        var viewFeatures = _device.GetFormatProperties(normalized.Format).OptimalTilingFeatures;
+        if ((viewFeatures & FormatFeatureFlags.ColorAttachmentBit) == 0) viewUsage &= ~ImageUsageFlags.ColorAttachmentBit;
+        if ((viewFeatures & FormatFeatureFlags.DepthStencilAttachmentBit) == 0) viewUsage &= ~ImageUsageFlags.DepthStencilAttachmentBit;
         var usage = new ImageViewUsageCreateInfo
         {
             SType = StructureType.ImageViewUsageCreateInfo,
             PNext = normalized.MinLod > 0 && _device.ImageViewMinLodSupported ? &minLod : null,
-            Usage = isStorage ? image.Usage : image.Usage & ~ImageUsageFlags.StorageBit,
+            Usage = viewUsage,
         };
         var create = new ImageViewCreateInfo
         {
