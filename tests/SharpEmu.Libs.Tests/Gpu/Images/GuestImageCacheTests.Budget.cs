@@ -26,6 +26,7 @@ public sealed partial class GuestImageCacheTests
             Assert.Equal((0UL, 0UL), cache.TrimExpiredPools(Environment.TickCount64));
         });
         harness.Finish();
+        harness.CollectErasedImages();
         harness.Worker.Run(() =>
         {
             var released = cache.TrimExpiredPools(Environment.TickCount64 + 12_000);
@@ -129,6 +130,7 @@ public sealed partial class GuestImageCacheTests
             harness.Image(bound).HeapChanged = null;
         });
         harness.Finish();
+        harness.CollectErasedImages();
         Assert.False(backing.Backing.Exists);
         var replacement = harness.Acquire(ref first);
         Assert.Equal(Bytes(0x12345678u), harness.ReadImageBytes(harness.Image(replacement)));

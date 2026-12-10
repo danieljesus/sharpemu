@@ -97,6 +97,7 @@ public sealed partial class GuestImageCacheTests
         var expected = Enumerable.Range(0, (int)layers)
             .Select(layer => gpuModified ? deviceValue : guestValue + (uint)layer).ToArray();
         Assert.Equal(Bytes(expected), harness.ReadImageBytes(destinationImage));
+        harness.CollectErasedImages();
         Assert.Equal(gpuModified, sourceImage.Backing.Handle.Handle == 0);
         for (uint layer = 0; layer < layers; layer++)
             Assert.Equal(Bytes(guestValue + layer), harness.Read(address + layer * sliceSize, sizeof(uint)));

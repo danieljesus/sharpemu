@@ -74,6 +74,7 @@ public sealed partial class GuestImageCacheTests
         var heap = image.Backing.MemoryHeap;
         harness.Worker.Run(() => harness.Images.DeleteImageForTest(id));
         harness.Finish();
+        harness.CollectErasedImages();
         if (entry is not null) Assert.Equal(Role.IdleImage, entry.Kind);
         if (_vulkan.DeviceInfo.Residency is not null)
             Assert.Equal(Band.Low, entry!.Applied);

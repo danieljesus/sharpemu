@@ -105,6 +105,10 @@ internal static class ImageCacheTestSupport
         harness.Scheduler.WaitForAllPriorityOperations();
     });
 
+    // A completed tick only queues the image slots it erased; the collector frees them and disposes their images.
+    public static void CollectErasedImages(this CacheHarness harness) =>
+        harness.Worker.Run(() => harness.Images.RunGarbageCollector(endsFrame: false));
+
     public static byte[] Bytes(uint value) => BitConverter.GetBytes(value);
 
     public static byte[] Bytes(params uint[] values)

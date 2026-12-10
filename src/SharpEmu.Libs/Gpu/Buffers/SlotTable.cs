@@ -61,6 +61,28 @@ public sealed class SlotTable<TResource> where TResource : class, IDisposable
         return new ResourceSlotIdentifier(index, _slots[(int)index].Generation);
     }
 
+    // Frees the slot without disposing its value, which the caller disposes (outside its lock).
+    public TResource Take(ResourceSlotIdentifier slotIdentifier)
+    {
+        if (!IsAllocated(slotIdentifier))
+        {
+            throw SubmissionScheduler.Fatal($"The slot is not allocated: index={slotIdentifier.Index} generation={slotIdentifier.Generation}.");
+        }
+
+        var slot = _slots[(int)slotIdentifier.Index];
+        var value = slot.Value!;
+        slot.Value = null;
+        if (++slot.Generation == 0)
+        {
+            slot.Generation = 1;
+        }
+
+        _slots[(int)slotIdentifier.Index] = slot;
+        _freeSlotIndices.Add(slotIdentifier.Index);
+        Count--;
+        return value;
+    }
+
     public void Erase(ResourceSlotIdentifier slotIdentifier)
     {
         if (!IsAllocated(slotIdentifier))

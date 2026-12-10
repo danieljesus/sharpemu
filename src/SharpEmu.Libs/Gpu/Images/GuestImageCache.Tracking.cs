@@ -150,7 +150,15 @@ public sealed partial class GuestImageCache
         EraseAfterCurrentTick(imageIdentifier, bytes, callerHoldsLock: true, discardBacking);
     }
 
-    // Frees the slot once the current tick completes, or at once when no tick is recording.
+    // SHARPEMU_DEFERRED_SLOT_ERASE (on; =0 turns it off): completion actions run on several threads without the cache lock,
+    // while workers read slots under its read lock, so a completed erase only queues the slot; RunGarbageCollector frees it
+    // under the lock and disposes the image outside it. Taking the lock in the completion action instead could deadlock a
+    // caller that already holds it.
+    internal static readonly bool DeferredSlotErase = Environment.GetEnvironmentVariable("SHARPEMU_DEFERRED_SLOT_ERASE") != "0";
+    private readonly System.Collections.Concurrent.ConcurrentQueue<ResourceSlotIdentifier> _pendingErases = new();
+
+    // Frees the slot once the current tick completes (at the next collection with SHARPEMU_DEFERRED_SLOT_ERASE), or at once
+    // when no tick is recording.
     private void EraseAfterCurrentTick(ResourceSlotIdentifier imageIdentifier, long bytes, bool callerHoldsLock, bool discardBacking)
     {
         if (_scheduler.Active)
@@ -159,7 +167,8 @@ public sealed partial class GuestImageCache
             if (discardBacking) Interlocked.Add(ref _pendingBudgetBytes, bytes);
             _scheduler.QueueCompletionAction(() =>
             {
-                _slots.Erase(imageIdentifier);
+                if (DeferredSlotErase) _pendingErases.Enqueue(imageIdentifier);
+                else _slots.Erase(imageIdentifier);
                 if (discardBacking) Interlocked.Add(ref _pendingBudgetBytes, -bytes);
                 Interlocked.Add(ref _pendingDestroyBytes, -bytes);
             });

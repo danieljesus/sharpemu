@@ -52,6 +52,7 @@ public sealed partial class GuestImageCacheTests
             harness.Images.DeleteImageForTest(plainId);
         });
         harness.Finish();
+        harness.CollectErasedImages();
 
         Assert.Equal(1, changes);
         Assert.False(held.Registered);
@@ -67,6 +68,7 @@ public sealed partial class GuestImageCacheTests
         harness.Worker.Run(erase);
         Assert.True(held.Backing.Exists);
         harness.Finish();
+        harness.CollectErasedImages();
         Assert.False(held.Backing.Exists);
         _vulkan.AssertNoValidationMessages();
     }

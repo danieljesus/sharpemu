@@ -82,7 +82,7 @@ public sealed unsafe partial class RenderHostDeviceTests
     }
 
     // A memo proven in this window must not outlive the removal of an image it names: the slot is erased once the tick
-    // completes, and binding it again would be fatal.
+    // completes and the collector runs, and binding it again would be fatal.
     [Fact]
     public void StagePreparation_ADeletedImageIsNotServedFromAProvenMemo()
     {
@@ -123,6 +123,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                 .Invoke(images, [first, false]);
             presenter.Harness.Scheduler.Finish();
             presenter.Harness.Scheduler.WaitForAllPriorityOperations();
+            images.RunGarbageCollector(endsFrame: false);
         });
         Assert.False(presenter.Run(() => presenter.Harness.Images.TryGetImage(first, out _)));
 

@@ -16,6 +16,25 @@ public sealed partial class GuestImageCache
     // texture it samples once per frame look stale, so it was deleted and uploaded again.
     public void RunGarbageCollector(bool endsFrame)
     {
+        List<CachedImage>? erased = null;
+        if (DeferredSlotErase && !_pendingErases.IsEmpty)
+        {
+            using (_lock.Hold())
+            {
+                while (_pendingErases.TryDequeue(out var imageIdentifier))
+                {
+                    if (_slots.IsAllocated(imageIdentifier)) (erased ??= new List<CachedImage>()).Add(_slots.Take(imageIdentifier));
+                }
+            }
+        }
+
+        RunGarbageCollectorCore(endsFrame);
+        if (erased is not null)
+            foreach (var image in erased) image.Dispose();
+    }
+
+    private void RunGarbageCollectorCore(bool endsFrame)
+    {
         using var held = _lock.Hold();
         var tick = endsFrame ? _collectionTick++ : _collectionTick;
         if (endsFrame && SharpEmu.Libs.VideoOut.RenderPhaseProfile.Enabled && tick % 300 == 0)

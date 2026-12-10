@@ -67,6 +67,7 @@ public sealed partial class GuestImageCacheTests
         Assert.True(pixels.Take(2 * 65536).All(value => value == (cpuWrite ? (byte)0x55 : (byte)0x77)));
         Assert.True(pixels.AsSpan(2 * 65536).SequenceEqual(expected.AsSpan(2 * 65536)));
         harness.Finish();
+        harness.CollectErasedImages();
         Assert.False(source.Backing.Exists);
         _vulkan.AssertNoValidationMessages();
     }
