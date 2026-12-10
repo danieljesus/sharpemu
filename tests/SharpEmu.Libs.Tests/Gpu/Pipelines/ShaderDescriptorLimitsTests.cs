@@ -33,6 +33,14 @@ public sealed unsafe class ShaderDescriptorLimitsTests
         Assert.Equal(DescriptorHeap.PoolCapacity.StorageImages, budget.StorageImages);
     }
 
+    // A layout that binds the bindless heap has at most two other sets, each no larger than one descriptor pool: the heap
+    // leaves them that many sampled images.
+    [Fact]
+    public void TheHeapLeavesRoomForTwoPoolSizedSets()
+    {
+        Assert.Equal(2 * DescriptorHeap.PoolCapacity.SampledImages, SharpEmu.ShaderCompiler.Resources.BindlessHeap.OtherSetsSampledImages);
+    }
+
     // The two stages of a pipeline built whole share one set and one pool, so each takes half of both.
     [Fact]
     public void StableGraphicsBudgetHalvesTheSetAndPoolLimits()

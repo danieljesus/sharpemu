@@ -12,9 +12,14 @@ namespace SharpEmu.ShaderCompiler.Resources;
 public static class BindlessHeap
 {
     public const uint DescriptorSet = 1;
+    // The sampled images a pipeline layout that binds the heap leaves to its other sets: a library layout has two (vertex
+    // and pixel), and a set holds no more than one descriptor pool (DescriptorHeap.PoolCapacity, 8192 sampled images).
+    public const uint OtherSetsSampledImages = 16384;
+
     // Every view of a draw has its own elements: a title that keeps two copies of a 46158-record texture heap beside its
-    // tables needs more than twice that.
-    public const uint Capacity = 131072;
+    // tables needs more than twice that. The image arrays and the other sets of a layout fit the 2^20 sampled images NVIDIA
+    // allows a layout ((2^20 - OtherSetsSampledImages) / 8 image classes); a multiple of 32 for the mark words.
+    public const uint Capacity = 129024;
     public const uint ImageRecordBytes = 32;
     // A T# an R128 image instruction reads is its first four words.
     public const uint R128RecordBytes = 16;

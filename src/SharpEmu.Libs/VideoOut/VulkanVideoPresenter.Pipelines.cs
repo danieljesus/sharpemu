@@ -1169,6 +1169,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 demand = demand.Add(DescriptorSetDemand.Of(binding.DescriptorType, binding.DescriptorCount));
             }
 
+            // A set is allocated from one descriptor pool, and the heap's arrays leave the other sets of a layout room for
+            // two such sets (BindlessHeap.OtherSetsSampledImages): a larger set would take a layout past the device limits.
+            if (!demand.Fits(DescriptorHeap.PoolCapacity))
+                throw new InvalidOperationException($"The shader descriptor set exceeds one descriptor pool: demand={demand} pool={DescriptorHeap.PoolCapacity}.");
+
             usesPushDescriptors = allowPush && descriptorCount <= _maxPushDescriptors;
             var bindingArray = bindings.ToArray();
             fixed (DescriptorSetLayoutBinding* bindingPointer = bindingArray)

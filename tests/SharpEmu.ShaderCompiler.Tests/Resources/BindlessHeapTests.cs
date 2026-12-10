@@ -300,6 +300,16 @@ public sealed class BindlessHeapTests
         Assert.Equal(BindlessHeap.ClassesPerWord, 1u << (int)BindlessHeap.ClassWordShift);
     }
 
+    // The image arrays and the other sets of a layout that binds the heap fit 2^20 sampled images, the layout limit of
+    // NVIDIA devices: past it vkCreatePipelineLayout breaks VUID-VkPipelineLayoutCreateInfo-pSetLayouts-03041.
+    [Fact]
+    public void TheHeapAndTheOtherSetsOfALayoutFitTheLayoutLimit()
+    {
+        Assert.Equal(0u, BindlessHeap.Capacity % 32);
+        Assert.True((ulong)BindlessHeap.ImageKinds.Length * BindlessHeap.Capacity + BindlessHeap.OtherSetsSampledImages <= 1UL << 20);
+        Assert.True(BindlessHeap.CallRecordFirstIndex > 2 * 46158);
+    }
+
     // An R128 image instruction reads a 16-byte T#: the words after it in the heap are another field of the record.
     // Large material records can hold their textures as 16-byte T#s one after another (at offsets such as 468, 484 and
     // 500 bytes in), so the 32 bytes at each were a T# followed by the next one, whose words set reserved bits of the

@@ -207,13 +207,16 @@ internal static unsafe partial class VulkanVideoPresenter
             var indexing = new PhysicalDeviceDescriptorIndexingProperties { SType = StructureType.PhysicalDeviceDescriptorIndexingProperties };
             var properties = new PhysicalDeviceProperties2 { SType = StructureType.PhysicalDeviceProperties2, PNext = &indexing };
             _vk.GetPhysicalDeviceProperties2(_physicalDevice, &properties);
-            var images = (ulong)BindlessHeap.ImageKinds.Length * BindlessHeap.Capacity;
-            var samplers = 2UL * BindlessHeap.Capacity;
+            // A layout that binds the heap holds its arrays and up to two other sets of one descriptor pool each.
+            var others = Gpu.Pipelines.DescriptorHeap.PoolCapacity.Scale(2);
+            var images = (ulong)BindlessHeap.ImageKinds.Length * BindlessHeap.Capacity + BindlessHeap.OtherSetsSampledImages;
+            var samplers = 2UL * BindlessHeap.Capacity + others.Samplers;
+            var resources = images + samplers + 1 + others.StorageBuffers + others.StorageImages;
             if (indexing.MaxDescriptorSetUpdateAfterBindSampledImages < images ||
                 indexing.MaxPerStageDescriptorUpdateAfterBindSampledImages < images ||
                 indexing.MaxDescriptorSetUpdateAfterBindSamplers < samplers ||
                 indexing.MaxPerStageDescriptorUpdateAfterBindSamplers < samplers ||
-                indexing.MaxPerStageUpdateAfterBindResources < images + samplers + 1)
+                indexing.MaxPerStageUpdateAfterBindResources < resources)
             {
                 Console.Error.WriteLine(
                     $"[LOADER][WARN] The device cannot hold the bindless heap arrays: images={images} " +
